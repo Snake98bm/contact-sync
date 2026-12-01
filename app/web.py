@@ -58,6 +58,13 @@ def esc(v):
     return html.escape("" if v is None else str(v))
 
 
+def js_str(v):
+    """A text as a JavaScript string that is safe inside a <script> block. json.dumps alone leaves
+    "</script>" and "<!--" as they are, and those end or break the block."""
+    return (json.dumps("" if v is None else str(v)).replace("<", "\\u003c").replace(">", "\\u003e")
+            .replace("&", "\\u0026"))
+
+
 def when(ts):
     if not ts:
         return "never"
@@ -168,7 +175,7 @@ def login_page(nxt="/", error="", has_password=False, has_passkey=True):
 <p class="muted small">Locked out? Delete <code>auth.json</code> in the container's data folder and restart it;
 a new setup code is printed in the log.</p>
 {PASSKEY_JS}<script>
-const nxt={json.dumps(nxt).replace("<", "\u003c")};
+const nxt={js_str(nxt)};
 const b=document.getElementById('go');
 if(b)b.onclick=async()=>{{if(!supported())return;say('');try{{const r=await signIn(nxt);location.href=r.next||'/'}}
 catch(e){{say(nice(e),true)}}}};</script>"""
@@ -716,9 +723,16 @@ def contact_page(p, r, history=(), msg="", error="", write_mode="off"):
     return page(p["name"] or "Contact", "/contacts", body)
 
 
+ADDR_TYPES = ("home", "work", "other")
+MORE_ADDR_MAX = 50                                         # addresses beyond one of each kind (Google only)
 PHONE_TYPES = ("mobile", "home", "work", "main", "other")
 MAIN_PHONE_TYPES = ("mobile", "home", "work", "other")       # the menu; anything else is an "Other label"
 SELECT_STYLE = "padding:7px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)"
+
+
+def _one_line(a):
+    return ", ".join(x for x in ((a.get("street") or "").replace("\n", " / "), a.get("city"), a.get("region"),
+                                 a.get("postal"), a.get("country")) if x)
 
 
 def _phone_row(k, value="", typ="mobile"):
@@ -750,7 +764,23 @@ def contact_edit_page(p, rec, error="", write_mode="test"):
     phone_rows = "".join(_phone_row(k, x.get("value", ""), (x.get("type") or "mobile").lower())
                          for k, x in enumerate(plist + [{}] * (1 if plist else 2)))
     emails = "\n".join(rec.get("emails") or [])
-    by_type = {a.get("type"): a for a in rec.get("addr") or []}
+    # The page has one box per kind of address (all Outlook can hold). Google can hold more: the first of
+    # each kind is shown, and the others travel with the form untouched, so saving doesn't delete them.
+    by_type, more = {}, []
+    for a in rec.get("addr") or []:
+        a = dict(a, type=a.get("type") if a.get("type") in ADDR_TYPES else "other")
+        if a["type"] in by_type:
+            more.append(a)
+        else:
+            by_type[a["type"]] = a
+    more_html = ""
+    if more:
+        more_html = (f'<p class="hint">{len(more)} more address{"es" if len(more) != 1 else ""} this page can\'t '
+                     f'show (Google holds more than one of a kind). {"They are" if len(more) != 1 else "It is"} '
+                     'kept as ' + ("they are" if len(more) != 1 else "it is") + ': '
+                     + "; ".join(esc(_one_line(a)) for a in more) + '</p>'
+                     + "".join(f'<input type="hidden" name="more_addr_{k}" value="{esc(json.dumps(a))}">'
+                               for k, a in enumerate(more)))
     addr_html = ""
     for t, label in (("home", "Home"), ("work", "Work / business"), ("other", "Other")):
         a = by_type.get(t, {})
@@ -781,7 +811,7 @@ def contact_edit_page(p, rec, error="", write_mode="test"):
         '<p style="margin:4px 0"><a href="#" onclick="return addPhone()">+ Add a phone</a></p>'
         '<div class="hint">Leave a number empty to remove it. “Other label…” keeps any label Google has '
         '(Outlook files those under Business).</div>' + ADD_PHONE_JS +
-        f'<div class="grid2" style="margin-top:14px">{addr_html}</div>'
+        f'<div class="grid2" style="margin-top:14px">{addr_html}</div>{more_html}'
         f'<label>Birthday</label><input type="text" name="birthday" value="{v("birthday")}" placeholder="YYYY-MM-DD or --MM-DD">'
         f'<label>Notes</label><textarea name="notes" rows="6" style="width:100%">{v("notes")}</textarea>'
         f'<p><button>Save to both</button> <a href="/contacts/{key}" style="margin-left:12px">Cancel</a></p></form>'
@@ -825,11 +855,20 @@ def parse_edit_form(f, validate=True):
             bad(f"Phone type “{typ}” should be a short word like {', '.join(PHONE_TYPES)}.")
         rec["phones"].append({"value": num.strip(), "type": typ})
     rec["addr"] = []
-    for t in ("home", "work", "other"):
+    for t in ADDR_TYPES:
         a = {"type": t, "street": (f(f"{t}_street") or "").replace("\r\n", "\n").strip()}
         a.update({k: (f(f"{t}_{k}") or "").strip() for k in ("city", "region", "postal", "country")})
         if any(a[k] for k in ("street", "city", "region", "postal", "country")):
             rec["addr"].append(a)
+    for k in range(MORE_ADDR_MAX):                      # addresses the page couldn't show: kept as they were
+        try:
+            a = json.loads(f(f"more_addr_{k}") or "null")
+        except ValueError:
+            a = None
+        if isinstance(a, dict) and a.get("type") in ADDR_TYPES:
+            a = {"type": a["type"], **{x: str(a.get(x) or "") for x in ("street", "city", "region", "postal", "country")}}
+            if any(a[x].strip() for x in ("street", "city", "region", "postal", "country")):
+                rec["addr"].append(a)
     b = rec["birthday"]
     if b and not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", b) or re.fullmatch(r"--\d{2}-\d{2}", b)):
         bad("Birthday must look like 1980-02-03, or --02-03 without a year.")
@@ -1037,6 +1076,8 @@ value is kept in the conflict list below.</li>
             f"<td>{pill(*SIDE[cf['kept_side']])} {esc(_short(cf['kept_value']))}</td>"
             f"<td>{pill(*SIDE[cf['lost_side']])} {esc(_short(cf['lost_value']))}</td></tr>" for cf in conflicts]
     b.append(_section("conflicts", "Conflicts", "The same field changed in both accounts; the newer edit was kept. "
+                      "For emails, phones and addresses the newer list comes first and entries only the other "
+                      "account had are kept as well. "
                       "To use the other value, open the contact and restore that version from its history, or edit it.",
                       rows, ["When", "Contact", "Field", "Kept", "Replaced"]))
     b.append(f"""<h2>Sync settings</h2><form method="post" action="/sync/settings">
@@ -1078,7 +1119,7 @@ def _name_editor(i):
     first = opts[0]
     radios = "".join(
         f"<label class='check' style='margin:2px 0;font-weight:500'><input type='radio' name='pick_{n}'"
-        f"{' checked' if k == 0 else ''} onclick=\"nm({n},{json.dumps(o).replace(chr(34), '&quot;')})\"> "
+        f"{' checked' if k == 0 else ''} onclick=\"nm({n},{esc(json.dumps(o))})\"> "
         f"{esc(o['label'])}</label>" for k, o in enumerate(opts))
     box = lambda f, ph, w: (f"<input type='text' name='{f}_{n}' id='{f}_{n}' value='{esc(first.get(f, ''))}' "
                             f"placeholder='{ph}' style='width:{w}px'>")
@@ -1328,6 +1369,7 @@ def cleanup_page(plan, st, write_mode, msg="", error="", people=None):
     off = "" if write_mode == "on" else ("<span class='small' style='color:var(--bad);margin-left:10px'>Write mode "
                                          "isn't On yet: switch it in Settings first.</span>")
     b.append(f'<p style="margin-top:20px"><button onclick="return confirm(\'Apply the ticked changes to both '
-             f'accounts? A backup is taken first.\')">Apply the ticked changes</button>{off}</p></form>')
+             f'accounts? A backup is taken first.\')">Apply the ticked changes</button>{off}</p>'
+             '<input type="hidden" name="form_end" value="1"></form>')     # last field: proves the form came whole
     b.append(NAME_JS + SAVE_CHOICES_JS.replace("PLANID", str(int(plan["plan_id"]))))
     return page("Cleanup", "/cleanup", "".join(b))

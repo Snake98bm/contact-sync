@@ -9,9 +9,16 @@ Each run reads both accounts and, per link:
 - changed on one side since the base: the changed fields are copied to the other side;
 - changed on both: merged field by field; where both changed the same field differently, the
   newer edit wins and the losing value goes to the conflict log;
+- emails, phones and addresses are lists: the side that receives a list keeps entries of its own that
+  the other side never had (Outlook holds 3 emails and one address of a kind, Google more), so copying
+  an edit, or settling a conflict, never deletes them;
 - gone from one side: confirmed with a direct read (Google's list can lag; Outlook keeps deleted
   contacts in Deleted Items), then the other copy is deleted. Both sides go to the recycle bin.
   More than `sync_max_deletes` in one run stops the deletes until you allow them on the Sync page.
+  Not when the same person is still on that side under another id (Outlook gives a contact a new id
+  when it moves to another folder; a contact deleted and typed in again is a new one too): then the
+  link moves to that copy and nothing is deleted.
+- a write that fails leaves the link as it was, so the next run sees the change again and retries.
 New contacts are created on the other side, or linked when a matching unlinked contact is there.
 Every write goes through writer.py: the write mode applies ("test" = only "Contact-Sync Test..."
 contacts sync) and every change keeps a copy first.
@@ -21,6 +28,7 @@ import logging
 import threading
 import time
 
+import addr
 import backup
 import clean
 import google
@@ -98,6 +106,51 @@ def _norm(field, v):
     return " ".join(str(v or "").split()).lower()
 
 
+LIST_FIELDS = ("emails", "phones", "addr")
+
+
+def _item_key(field, x, region="US"):
+    """What makes two entries of a list the same one: the address of an email, the number of a phone
+    (however it is written), the street of an address."""
+    if field == "emails":
+        return clean.norm_email(x)
+    if field == "phones":
+        v = x.get("value") or ""
+        return clean.norm_phone(v, region)[0] or "".join(ch for ch in v if ch.isdigit()) or " ".join(v.split()).lower()
+    return addr.street_key(x) or model.addr_line(x).lower()
+
+
+def _own(field, sent, sender_base, mine, region="US"):
+    """What the receiving side keeps when a list field is copied to it: its own entries that the sending
+    side never had. Outlook holds 3 emails, 5 phones and one address of a kind; Google holds more, and an
+    edit of that field in Outlook must not delete what Outlook never had room for.
+    Addresses go by kind. Where the receiving side has one of a kind, that is the sender's one (replaced or
+    removed, as always). Where it has several, the one with the sender's street (else the first) is."""
+    theirs = list(sender_base or []) + list(sent or [])
+    if field != "addr":
+        had = {_item_key(field, x, region) for x in theirs}
+        return [x for x in mine or [] if _item_key(field, x, region) not in had]
+    keep = []
+    kind_of = lambda a: a.get("type") if a.get("type") in model.GRAPH_ADDR else "other"
+    for kind in model.GRAPH_ADDR:
+        own = [a for a in mine or [] if kind_of(a) == kind]
+        had = {_item_key(field, a) for a in theirs if kind_of(a) == kind}
+        if not had:
+            keep += own                         # the sender never had an address of this kind
+        elif len(own) > 1:
+            drop = [a for a in own if _item_key(field, a) in had] or own[:1]
+            keep += [a for a in own if all(a is not d for d in drop)]
+    return keep
+
+
+def _copied(field, sent, sender_base, mine, region="US"):
+    """The value the receiving side gets for a field that changed on the other side: that value, and for
+    a list also the receiving side's own entries (see _own)."""
+    if field not in LIST_FIELDS:
+        return sent
+    return list(sent or []) + _own(field, sent, sender_base, mine, region)
+
+
 def is_test(name):
     return (name or "").startswith(writer.TEST_PREFIX)
 
@@ -139,6 +192,61 @@ def _new_link(ms_raw, g_raw):
     for side, raw in (("microsoft", ms_raw), ("google", g_raw)):
         store.x("INSERT OR IGNORE INTO seen(side, id, ts) VALUES(?,?,?)", (side, _id(side, raw), time.time()))
     return lid
+
+
+def _restore_bases(lk):
+    """Put a link's saved state back to `lk` (the row as it was read at the start of the run)."""
+    store.x("UPDATE links SET base_ms=?, base_g=?, raw_ms=?, raw_g=?, upd_ms=?, upd_g=?, synced=? WHERE id=?",
+            (lk["base_ms"], lk["base_g"], lk["raw_ms"], lk["raw_g"], lk["upd_ms"], lk["upd_g"], lk["synced"],
+             lk["id"]))
+
+
+def _same_name(a, b):
+    """Two copies carry the same name: both have none, or the names match. A contact with a name and one
+    without are not taken for the same person here (a bare phone number is not “Jane Example”)."""
+    ka, kb = clean.name_key(a), clean.name_key(b)
+    return ka == kb or bool(ka and kb and clean.names_match(a, b))
+
+
+def _relink(gone, data, names, c, lines):
+    """Links whose copy on one side is gone although the same person is still in that account under
+    another id: Outlook gives a contact a new id when it is moved to another folder, and a contact that
+    was deleted and typed in again is a new one too. Deleting the other account's copy would then take
+    the person out of both accounts, so the link moves to the copy that is there and nothing is deleted.
+    The same person = an unlinked contact that is exactly what the gone copy was at the last sync, or one
+    that shares an email or phone with it and carries the same name. Returns the ids of those links."""
+    todo = [(lk, m[0]) for lk, m in gone if len(m) == 1]
+    if not todo:
+        return set()
+    region = store.load_settings().get("default_region", "US")
+    linked = {(s, lk[COL[s][0]]) for lk in links() for s in SIDES}
+    pool, kept = {}, set()
+    for lk, side in todo:
+        if side not in pool:            # every unlinked contact on that side, worked out once
+            pool[side] = [(cid, raw, common(side, raw, names)) for cid, raw in data[side].items()
+                          if (side, cid) not in linked]
+        free = [x for x in pool[side] if (side, x[0]) not in linked]
+        base = json.loads(lk[COL[side][1]] or "{}")
+        hit = next((x for x in free if any(base.values()) and model.editable(x[2]) == base), None)
+        if hit is None:
+            keep, old_raw = OTHER[side], json.loads(lk[COL[side][2]] or "{}")
+            old = common(side, old_raw, names) if _id(side, old_raw) else \
+                common(keep, data[keep][lk[COL[keep][0]]], names)
+            keys = clean.keys(old, region)
+            same = [x for x in free if keys & clean.keys(x[2], region) and _same_name(old, x[2])]
+            hit = max(same, key=lambda x: x[2].get("updated") or "", default=None)
+        if hit is None:
+            continue
+        cid, raw, _ = hit
+        _save_link(lk["id"], side, raw)
+        store.x("INSERT OR IGNORE INTO seen(side, id, ts) VALUES(?,?,?)", (side, cid, time.time()))
+        linked.add((side, cid))
+        kept.add(lk["id"])
+        c["linked_new"] += 1
+        why = "moved to another folder, or added again" if side == "microsoft" else "added again"
+        lines.append(f"Kept “{lk['name']}”: it is still in {LABEL[side]} under a new id ({why}), so the link "
+                     "moved to that copy and nothing was deleted")
+    return kept
 
 
 # ---------- reading ----------
@@ -215,7 +323,7 @@ def run(trigger="schedule", allow_deletes=False):
             raise RuntimeError("Sync is paused.")
         if writer.mode() == "off":
             raise RuntimeError("Write mode is off, so nothing can be synced.")
-        test = writer.mode() == "test"
+        test = writer.tests_only()          # write mode "test", or an API-key run (always test contacts only)
         data, folder_ids, names = _fetch()
         all_links = links()
         for side in SIDES:          # a side that suddenly reads (nearly) empty is an outage, not deletes
@@ -242,6 +350,8 @@ def run(trigger="schedule", allow_deletes=False):
             missing = [s for s in SIDES if lk[COL[s][0]] not in data[s]]
             if missing:
                 gone.append((lk, missing))
+        moved = _relink(gone, data, names, c, lines)        # still there under a new id: not a delete
+        gone = [(lk, m) for lk, m in gone if lk["id"] not in moved]
         to_delete = [(lk, m[0]) for lk, m in gone if len(m) == 1]
         max_del = int(store.load_settings().get("sync_max_deletes", 10))
         if len(to_delete) > max_del and not allow_deletes:
@@ -251,6 +361,8 @@ def run(trigger="schedule", allow_deletes=False):
         for lk, m in gone:
             if len(m) == 2:                                 # gone from both: just forget the link
                 store.x("DELETE FROM links WHERE id=?", (lk["id"],))
+        dropped = []                    # copies deleted in this run
+
         def one_delete(job):
             lk, gone_side = job
             c, lines = dict.fromkeys(counts, 0), []
@@ -265,6 +377,7 @@ def run(trigger="schedule", allow_deletes=False):
                     saved["photos"] = {gone_side: photo}
                 writer.delete([{"side": keep, "id": lk[COL[keep][0]]}], also_saved=saved,
                               note=f"sync: deleted in {LABEL[gone_side]}")
+                dropped.append((keep, lk[COL[keep][0]]))
                 store.x("DELETE FROM links WHERE id=?", (lk["id"],))
                 c["deleted"] += 1
                 lines.append(f"Deleted “{lk['name']}” from {LABEL[keep]} (deleted in {LABEL[gone_side]})")
@@ -284,6 +397,8 @@ def run(trigger="schedule", allow_deletes=False):
                 lines.extend(wl)
 
         add_up(par.run_all(one_delete, to_delete))
+        for side, cid in dropped:       # gone now: a new contact must never be matched and linked to one of these
+            data[side].pop(cid, None)
 
         # 2) links present on both sides (several at once: each link is its own pair of contacts)
         state["step"] = "Copying changes"
@@ -305,7 +420,7 @@ def run(trigger="schedule", allow_deletes=False):
 
         # 3) contacts that appeared since the last run
         state["step"] = "Adding new contacts"
-        _new_contacts(data, names, test, c, lines)
+        _new_contacts(data, names, test, c, lines, folder_ids)
     except Exception as e:
         log.exception("sync run failed")
         store.x("UPDATE sync_runs SET error=? WHERE id=?", (str(e)[:500], rid))
@@ -337,40 +452,56 @@ def _merge(lk, a, b, test, c, lines):
         c["skipped"] += 1
         return
     newer_ms = _when(updated_of("microsoft", a)) >= _when(updated_of("google", b))
+    region = store.load_settings().get("default_region", "US")
     to_a, to_b = dict(ra), dict(rb)
+    conflicts = []
     for f in sorted(ca | cb):
         if f in ca and f not in cb:
-            to_b[f] = ra[f]
+            to_b[f] = _copied(f, ra[f], base_a.get(f), rb[f], region)
         elif f in cb and f not in ca:
-            to_a[f] = rb[f]
+            to_a[f] = _copied(f, rb[f], base_b.get(f), ra[f], region)
         elif _norm(f, ra[f]) != _norm(f, rb[f]):
             win, lose = ("microsoft", "google") if newer_ms else ("google", "microsoft")
-            val = ra[f] if newer_ms else rb[f]
-            lost = rb[f] if newer_ms else ra[f]
+            val, lost = (ra[f], rb[f]) if newer_ms else (rb[f], ra[f])
+            # a list: the newer one, and after it what only the other side holds (nothing of that is dropped)
+            val = _copied(f, val, (base_a if newer_ms else base_b).get(f), lost, region)
             to_a[f], to_b[f] = val, val
-            store.x("INSERT INTO conflicts(ts, link_id, name, field, kept_side, kept_value, lost_side, lost_value) "
-                    "VALUES(?,?,?,?,?,?,?,?)", (time.time(), lk["id"], name, f, win, json.dumps(val),
-                                                lose, json.dumps(lost)))
-            c["conflicts"] += 1
-            lines.append(f"Conflict on “{name}” ({f}): kept the newer {LABEL[win]} value")
+            conflicts.append((f, win, lose, val, lost))
     try:
         for side, rec, cur, src in (("google", to_b, rb, "microsoft"), ("microsoft", to_a, ra, "google")):
-            if rec != cur:
-                writer.update([{"side": side, "id": lk[COL[side][0]]}], rec, action="sync",
-                              note=f"sync: changes from {LABEL[src]}")
-                c["updated"] += 1
-                changed = sorted(f for f in model.EDIT_FIELDS if rec.get(f) != cur.get(f))
-                lines.append(f"Updated “{name}” in {LABEL[side]}: {', '.join(changed)}")
-    except writer.Refused as e:
+            if rec == cur:
+                continue
+            warns = writer.update([{"side": side, "id": lk[COL[side][0]]}], rec, action="sync",
+                                  note=f"sync: changes from {LABEL[src]}")
+            c["updated"] += 1
+            changed = sorted(f for f in model.EDIT_FIELDS if rec.get(f) != cur.get(f))
+            lines.append(f"Updated “{name}” in {LABEL[side]}: {', '.join(changed)}"
+                         + (f" ({'; '.join(warns)})" if warns else ""))
+            for f, win, lose, val, lost in conflicts:
+                if lose == side:            # this write settled it: now it goes in the conflict list (once)
+                    store.x("INSERT INTO conflicts(ts, link_id, name, field, kept_side, kept_value, lost_side, "
+                            "lost_value) VALUES(?,?,?,?,?,?,?,?)",
+                            (time.time(), lk["id"], name, f, win, json.dumps(val), lose, json.dumps(lost)))
+                    c["conflicts"] += 1
+                    lines.append(f"Conflict on “{name}” ({f}): kept the newer {LABEL[win]} value")
+    except Exception as e:
+        # A write did not go through. The link must stay as it was before this run, so the next run sees
+        # the change again and retries: saving new bases here would record the two sides as in step and
+        # the edit would never be copied. (writer already reported a side that did go through, which moved
+        # that side's base; changes that were copied are found equal next time and left alone.)
+        _restore_bases(lk)
+        if not isinstance(e, writer.Refused):
+            raise
         c["skipped"] += 1
         lines.append(f"Skipped “{name}”: {e}")
+        return
     # the new bases are what each side looks like now
     for side in SIDES:
         raw, _ = writer._fresh({"side": side, "id": lk[COL[side][0]]})
         _save_link(lk["id"], side, raw)
 
 
-def _new_contacts(data, names, test, c, lines):
+def _new_contacts(data, names, test, c, lines, folder_ids=frozenset()):
     seen = {(r["side"], r["id"]) for r in store.q("SELECT side, id FROM seen")}
     linked = {("microsoft", lk["ms_id"]) for lk in links()} | {("google", lk["g_id"]) for lk in links()}
     region = store.load_settings().get("default_region", "US")
@@ -385,18 +516,29 @@ def _new_contacts(data, names, test, c, lines):
                 c["skipped"] += 1
                 continue                        # not marked seen: it syncs once writing is "on"
             keys = clean.keys(new, region)
-            match = next((o for o in unlinked[other] if (other, o["id"]) not in linked
-                          and keys & clean.keys(o, region) and clean.names_match(new, o)), None)
             try:
+                match = there = None
+                while True:
+                    match = next((o for o in unlinked[other] if (other, o["id"]) not in linked
+                                  and keys & clean.keys(o, region) and clean.names_match(new, o)), None)
+                    if not match:
+                        break
+                    # read it directly first: the list can be behind, and a link to a copy that was just
+                    # deleted would get this new contact deleted on the next run
+                    there = really_gone(other, match["id"], folder_ids)
+                    if there is not None:
+                        break
+                    data[other].pop(match["id"], None)
+                    unlinked[other] = [o for o in unlinked[other] if o["id"] != match["id"]]
                 if match:
-                    pair = {side: raw, other: data[other][match["id"]]}
+                    pair = {side: raw, other: there}
                     _new_link(pair["microsoft"], pair["google"])
                     linked |= {("microsoft", _id("microsoft", pair["microsoft"])), ("google", _id("google", pair["google"]))}
                     c["linked_new"] += 1
                     lines.append(f"Linked new “{new['name']}” in {LABEL[side]} to the same contact in {LABEL[other]}")
                 else:
-                    ids, _ = writer.create(model.editable(new), sides=(other,), action="sync",
-                                           note=f"sync: new in {LABEL[side]}")
+                    ids, warns = writer.create(model.editable(new), sides=(other,), action="sync",
+                                               note=f"sync: new in {LABEL[side]}")
                     # handled from this moment: if anything below fails, the next run must not copy it again
                     store.x("INSERT OR IGNORE INTO seen(side, id, ts) VALUES(?,?,?)", (side, cid, time.time()))
                     made, _ = writer._fresh({"side": other, "id": ids[other]})
@@ -404,7 +546,8 @@ def _new_contacts(data, names, test, c, lines):
                     _new_link(pair["microsoft"], pair["google"])
                     linked |= {(side, cid), (other, ids[other])}
                     c["created"] += 1
-                    lines.append(f"Copied new “{new['name']}” from {LABEL[side]} to {LABEL[other]}")
+                    lines.append(f"Copied new “{new['name']}” from {LABEL[side]} to {LABEL[other]}"
+                                 + (f" ({'; '.join(warns)})" if warns else ""))
             except writer.Refused as e:
                 c["skipped"] += 1
                 lines.append(f"Skipped new “{new['name']}”: {e}")

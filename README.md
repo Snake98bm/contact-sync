@@ -3,7 +3,7 @@
 A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchange) contacts** and
 **Google Contacts** in step, after cleaning them up first.
 
-> **Status: 0.13.** Backup, a one-time cleanup you review and approve, and two-way sync are all
+> **Status: 0.14.** Backup, a one-time cleanup you review and approve, and two-way sync are all
 > working. Nothing is written until **write mode** is switched on in Settings, and every change keeps
 > a copy first (contact history, recycle bin), so it can be undone. Only the contact calls listed in
 > `app/net.py` can write; everything else is refused in code.
@@ -19,7 +19,7 @@ A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchang
   - **Shared phones and emails:** decide per household; you can mark a number as rightly shared.
   - **Fix addresses:**
     - split an address typed into the street box into street, city, state and ZIP
-    - fill a missing state from the ZIP
+    - fill a missing state from the ZIP (US addresses only; a foreign postal code is left alone)
     - look up a missing ZIP or city: first the US Census Bureau geocoder, then OpenStreetMap
       (only the street line, city and state are sent; see [PRIVACY.md](PRIVACY.md))
     - correct a wrong ZIP or a jumbled or misspelled street
@@ -31,6 +31,12 @@ A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchang
 - **Two-way sync** every hour: the newest edit wins field by field, with a conflict log. Deletes
   carry over to the other account and go to the recycle bin (kept 2 years, photos included). More
   than 10 deletes in one run wait for your OK.
+  - A contact that only got a new id (moved to another Outlook folder, or deleted and added again)
+    is not a delete: the link follows it and nothing is removed.
+  - Emails, phones and addresses: each account keeps entries the other never had (Outlook holds
+    3 emails and one address of a kind, Google more), so an edit on one side never deletes them.
+  - A write that fails is tried again on the next run, and the run's details say what Outlook could
+    not keep.
 - **Nightly backup** of both sides: raw API data (`.json.gz`, what a restore uses), photos, and a
   `.vcf` per side that any contacts app can import. Kept 30 days by default.
 - An optional API key for scripts (`/api/status`, `/api/report`, `/api/backups`, `POST /api/run`).
@@ -99,7 +105,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.13.11 -c "python /tests/test_clean.py && python /tests/test_model.py && python /tests/test_webauthn.py && python /tests/test_access.py && python /tests/test_writer.py && python /tests/test_sync.py && python /tests/test_cleanup.py && python /tests/test_addr.py && python /tests/test_pages.py"
+docker run --rm --entrypoint sh local/contact-sync:0.14.3 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.

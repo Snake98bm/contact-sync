@@ -193,13 +193,14 @@ def to_graph(rec, base=None):
         mobile = mobile[:1]
     if len(home) > 2 or len(business) > 2:
         warn.append("Outlook keeps 2 home and 2 business phones; extra numbers left out")
+    person = _clean(f"{rec.get('given') or ''} {rec.get('middle') or ''} {rec.get('family') or ''}")
     body = {
         "givenName": rec.get("given") or None, "middleName": rec.get("middle") or None,
         "surname": rec.get("family") or None,
         # Only a person's name goes in displayName. A company-only contact keeps it empty, like Outlook
         # makes it: with the company there, iPhones show the Outlook copy as a person and the Google
         # copy as a company, and list the contact twice.
-        "displayName": _clean(f"{rec.get('given') or ''} {rec.get('middle') or ''} {rec.get('family') or ''}"),
+        "displayName": person,
         "companyName": rec.get("company") or None, "jobTitle": rec.get("title") or None,
         "emailAddresses": [{"address": e, "name": names.get(e.lower()) or e} for e in emails[:3]],
         "mobilePhone": mobile[0] if mobile else None, "homePhones": home[:2], "businessPhones": business[:2],
@@ -214,6 +215,8 @@ def to_graph(rec, base=None):
         seen.add(kind)
         body[kind] = {"street": a.get("street", ""), "city": a.get("city", ""), "state": a.get("region", ""),
                       "postalCode": a.get("postal", ""), "countryOrRegion": a.get("country", "")}
+    if not person and not rec.get("company") and _clean(base.get("displayName")):
+        del body["displayName"]              # only a display name, no name parts and no company: it is the name, keep it
     for kind in GRAPH_ADDR.values():         # blank fields clear an address that was removed
         body.setdefault(kind, {"street": "", "city": "", "state": "", "postalCode": "", "countryOrRegion": ""})
     b = rec.get("birthday") or ""
@@ -264,16 +267,23 @@ def to_people(rec, base=None):
     norm_t = lambda t: t if (t or "").lower() in GRAPH_ADDR else "other"
     first = lambda s: " ".join((s or "").split("\n")[0].lower().split())
     old_addr = [_strip(a) for a in base.get("addresses") or []]
-    used = set()
+    new_addr = list(rec.get("addr") or [])
+    kind = lambda o: norm_t((o.get("type") or "other").lower())
+    picks, used = {}, set()
+    for same_street in (True, False):         # the same place first; then what is left of that kind, in order
+        for n, a in enumerate(new_addr):
+            if n in picks:
+                continue
+            pick = next((i for i, o in enumerate(old_addr) if i not in used and kind(o) == (a.get("type") or "other")
+                         and (not same_street or first(o.get("streetAddress")) == first(a.get("street")))), None)
+            if pick is not None:
+                picks[n] = pick
+                used.add(pick)
     addresses = []
-    for a in rec.get("addr") or []:
+    for n, a in enumerate(new_addr):
         t = a.get("type") or "other"
-        cands = [i for i, o in enumerate(old_addr) if i not in used and norm_t((o.get("type") or "other").lower()) == t]
-        pick = next((i for i in cands if first(old_addr[i].get("streetAddress")) == first(a.get("street"))),
-                    cands[0] if cands else None)
+        pick = picks.get(n)
         item = dict(old_addr[pick]) if pick is not None else {}
-        if pick is not None:
-            used.add(pick)
         item.pop("formattedValue", None)          # Google rebuilds it from the parts
         item.update({"type": item.get("type") or t, "streetAddress": a.get("street", ""), "city": a.get("city", ""),
                      "region": a.get("region", ""), "postalCode": a.get("postal", ""), "country": a.get("country", "")})
@@ -283,7 +293,9 @@ def to_people(rec, base=None):
                                                  "honorificSuffix")) else [],
         "emailAddresses": [dict(old_emails.get(e.lower(), {}), value=e) for e in rec.get("emails") or []],
         "phoneNumbers": phones,
-        "organizations": [org] if (org.get("name") or org.get("title") or org.get("department")) else [],
+        # the record knows one company; Google can hold more, and those stay as they are
+        "organizations": ([org] if (org.get("name") or org.get("title") or org.get("department")) else [])
+        + [_strip(o) for o in (base.get("organizations") or [])[1:]],
         "biographies": [{"value": rec["notes"], "contentType": "TEXT_PLAIN"}] if rec.get("notes") else [],
         "addresses": addresses,
         "birthdays": [],
