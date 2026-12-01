@@ -294,6 +294,26 @@ def test_street_differs():
     assert not addr.street_differs("5 north example drive", "5 N EXAMPLE DR")
 
 
+def test_foreign_postal_code_is_not_a_zip():
+    """A five-digit postal code abroad is no ZIP: Berlin 10115 got the state NY, ticked by default."""
+    berlin = A("Invalidenstr. 1", "Berlin", "", "10115", "Germany")
+    assert addr.offline_fix(berlin)["region"] == ""
+    assert addr.offline_fix(A("1 Example St", "New York", "", "10115"))["region"] == "NY"          # no country: US
+    assert addr.offline_fix(A("1 Example St", "New York", "", "10115", "USA"))["region"] == "NY"
+    asked = []
+    real_census, real_osm = addr.census, addr.osm
+    addr.census = lambda a, **kw: asked.append(("census", a)) or {"city": "X", "region": "NY", "postal": "10115",
+                                                                  "matched": "x", "street": "1 X St"}
+    addr.osm = lambda a, **kw: asked.append(("osm", a))
+    try:
+        after, how, confident = addr.fix(berlin, lookup=True, osm_lookup=True)
+        mexico = addr.fix(A("Av. Reforma 222", "Ciudad de México", "", "06600", "Mexico"), lookup=True, osm_lookup=True)[0]
+    finally:
+        addr.census, addr.osm = real_census, real_osm
+    assert not asked, "a foreign address was sent to the US lookups"
+    assert after == berlin and not how and mexico["region"] == "", (after, how)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

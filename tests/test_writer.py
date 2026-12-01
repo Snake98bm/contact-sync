@@ -2,6 +2,7 @@
 fidelity restore, merge-on-edit, partial failures, in-place page updates, format round trips and
 the network guard. Run: python tests/test_writer.py"""
 import copy
+import html.parser
 import io
 import os
 import sys
@@ -380,6 +381,113 @@ def test_edit_form_keeps_typed_input():
     assert rec["notes"] == "my long notes" and rec["phones"] == [{"value": "555 0100", "type": "cottage"}]
     form["emails"] = "x@example.com"
     assert web.parse_edit_form(f)["phones"][0]["type"] == "cottage"           # custom labels are accepted
+
+
+def test_failed_delete_leaves_nothing_to_restore():
+    """A delete that removed nothing must not leave a recycle-bin row: restoring it would make a second copy."""
+    set_mode("test")
+    ids, _ = writer.create(dict(writer.TEST_REC, emails=["bin@example.com"]))
+    before = len(writer.bin_items())
+    real_ms, real_g = msgraph.delete_contact, google.delete_person
+
+    def down(cid):
+        raise net.HttpError(503, "backend error", cid)
+    msgraph.delete_contact = down                       # the first account fails: nothing is deleted
+    try:
+        assert refused(lambda: writer.delete(members(ids)))
+    finally:
+        msgraph.delete_contact = real_ms
+    assert ids["microsoft"] in MS and ids["google"] in G
+    assert len(writer.bin_items()) == before, "a contact that still exists is offered for restore"
+    assert refused(lambda: writer.delete([{"side": "microsoft", "id": ids["microsoft"]}])) is False   # works again
+    assert len(writer.bin_items()) == before + 1
+    # one account done, the other failed: the row stays, it holds the only copy of the side that is gone
+    ids, _ = writer.create(dict(writer.TEST_REC, emails=["bin2@example.com"]))
+    google.delete_person = down
+    try:
+        assert refused(lambda: writer.delete(members(ids)))
+    finally:
+        google.delete_person = real_g
+    assert ids["microsoft"] not in MS and ids["google"] in G
+    assert len(writer.bin_items()) == before + 2
+
+
+def test_display_name_only_contact_keeps_its_name():
+    """An Outlook contact with only a display name (no first/last name, no company): an update must not blank it."""
+    base = {"id": "AAM1", "displayName": "Front Desk", "mobilePhone": "(555) 555-0100"}
+    rec = model.editable(model.from_graph(base))
+    assert model.from_graph(base)["name"] == "Front Desk" and not (rec["given"] or rec["family"] or rec["company"])
+    body, _ = model.to_graph(dict(rec, notes="call before noon"), base)
+    assert "displayName" not in body, body.get("displayName")          # left out of the PATCH: Outlook keeps it
+    assert model.to_graph(dict(rec, given="Frank", family="Desk"), base)[0]["displayName"] == "Frank Desk"
+    # a company-only contact still keeps an empty display name (see 0.13.13), and so does a new contact
+    assert model.to_graph(dict(rec, company="Example Co"), dict(base, displayName="Example Co"))[0]["displayName"] == ""
+    assert model.to_graph(dict(rec, company="Example Co"))[0]["displayName"] == ""
+
+
+class _Fields(html.parser.HTMLParser):
+    """The values a browser would post from a page's form, as it stands (nothing typed)."""
+    def __init__(self):
+        super().__init__()
+        self.fields, self._ta, self._sel = {}, None, None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "input" and a.get("name"):
+            self.fields[a["name"]] = a.get("value", "")
+        elif tag == "textarea":
+            self._ta = [a.get("name"), ""]
+        elif tag == "select":
+            self._sel = a.get("name")
+        elif tag == "option" and self._sel and "selected" in a:
+            self.fields[self._sel] = a.get("value", "")
+
+    def handle_data(self, data):
+        if self._ta:
+            self._ta[1] += data
+
+    def handle_endtag(self, tag):
+        if tag == "textarea" and self._ta:
+            self.fields[self._ta[0]], self._ta = self._ta[1], None
+        elif tag == "select":
+            self._sel = None
+
+
+def test_edit_page_keeps_what_it_cannot_show():
+    """Google can hold several addresses of one kind and several organisations; the edit page shows one of
+    each. Saving the page (0.14.2) deleted the rest."""
+    raw = {"resourceName": "people/c1", "etag": "e1", "names": [{"givenName": "Pat", "familyName": "Example"}],
+           "phoneNumbers": [{"value": "+1 (555) 555-0100", "type": "mobile"}],
+           "organizations": [{"name": "Example Co", "title": "Owner"}, {"name": "Second Co", "title": "Advisor"}],
+           "addresses": [{"type": "work", "streetAddress": "1 Main St", "city": "Springfield", "region": "CA", "postalCode": "90000"},
+                         {"type": "work", "streetAddress": "99 Depot Rd", "city": "Shelbyville", "region": "CA", "postalCode": "90001"},
+                         {"type": "Cabin", "streetAddress": "5 Lake Rd", "city": "Tahoe City", "region": "CA", "postalCode": "96145"},
+                         {"type": "other", "streetAddress": "7 Pine St", "city": "Reno", "region": "NV", "postalCode": "89501"}]}
+    c = model.from_people(raw, {})
+    p = {"key": "0" * 12, "name": c["name"], "members": [c], "ms": 0, "google": 1}
+    page = web.contact_edit_page(p, model.editable(c), write_mode="on")
+    assert "2 more addresses" in page and "99 Depot Rd" in page and "7 Pine St" in page
+    form = _Fields()
+    form.feed(page)
+    saved = web.parse_edit_form(lambda k: form.fields.get(k, ""))          # saved without touching anything
+    body = model.to_people(saved, raw)
+    assert sorted(a["streetAddress"] for a in body["addresses"]) == ["1 Main St", "5 Lake Rd", "7 Pine St", "99 Depot Rd"]
+    assert {a["streetAddress"]: a["type"] for a in body["addresses"]}["5 Lake Rd"] == "Cabin"      # own label kept
+    assert [o["name"] for o in body["organizations"]] == ["Example Co", "Second Co"]
+    # the street that is shown gets edited: the hidden address of the same kind keeps its own data
+    form.fields["work_street"] = "2 Main St"
+    body = model.to_people(web.parse_edit_form(lambda k: form.fields.get(k, "")), raw)
+    by_street = {a["streetAddress"]: a for a in body["addresses"]}
+    assert set(by_street) == {"2 Main St", "99 Depot Rd", "5 Lake Rd", "7 Pine St"}
+    assert by_street["99 Depot Rd"]["city"] == "Shelbyville" and by_street["2 Main St"]["city"] == "Springfield"
+    # the form shown again after a typing mistake still carries them
+    form.fields["emails"] = "not an email"
+    again = web.contact_edit_page(p, web.parse_edit_form(lambda k: form.fields.get(k, ""), validate=False), "bad", "on")
+    assert "99 Depot Rd" in again and 'name="more_addr_1"' in again
+    # a made-up hidden field can't smuggle anything odd in
+    odd = web.parse_edit_form({"given": "Pat", "more_addr_0": '{"type": "x", "street": "1"}', "more_addr_1": "[1]",
+                               "more_addr_2": "not json"}.get)
+    assert odd["addr"] == []
 
 
 if __name__ == "__main__":

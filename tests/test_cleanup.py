@@ -431,6 +431,35 @@ def test_old_plan_row_delete_takes_the_linked_copy_too():
     assert "Microsoft 365 and Google" in msg or "Google and Microsoft 365" in msg, msg
 
 
+def test_combine_keeps_the_longer_note():
+    """One copy's note is the start of the other's: the longer one is kept, whichever comes first
+    (0.14.2 kept the shorter one when it came first)."""
+    short, long_ = "Gate code 12", "Gate code 12\nDog is friendly. Deliveries at the side door."
+    for recs in ([{"notes": short}, {"notes": long_}], [{"notes": long_}, {"notes": short}]):
+        assert cleanup.combine_recs([dict(r, given="Pat") for r in recs])["notes"] == long_
+    both = cleanup.combine_recs([{"given": "Pat", "notes": "likes tea"}, {"given": "Pat", "notes": "allergic to nuts"}])
+    assert both["notes"] == "likes tea\n\nallergic to nuts"
+    three = cleanup.combine_recs([{"given": "Pat", "notes": "likes tea"}, {"given": "Pat", "notes": "Gate 7"},
+                                  {"given": "Pat", "notes": "Gate 7, then left"}])
+    assert three["notes"] == "likes tea\n\nGate 7, then left", three["notes"]
+
+
+def test_combine_says_what_outlook_could_not_keep():
+    """Outlook holds 3 emails. Combining copies with more used to drop the rest from the Outlook copy silently."""
+    mode("on")
+    ms_put("AAM-many", {"givenName": "Many", "surname": "Mails", "displayName": "Many Mails",
+                        "emailAddresses": [{"address": "m1@example.com", "name": "m1@example.com"}]})
+    g_put("people/c-many", {"names": [{"givenName": "Many", "familyName": "Mails"}],
+                            "emailAddresses": [{"value": f"m{n}@example.com"} for n in (1, 2, 3, 4)]})
+    item = {"kind": "combine", "title": "Many Mails",
+            "members": [{"side": "microsoft", "id": "AAM-many", "name": "Many Mails"},
+                        {"side": "google", "id": "people/c-many", "name": "Many Mails"}]}
+    msg = cleanup._do_combine(item, "US", {})
+    assert "combined 2 copies" in msg and "Outlook keeps 3 emails; 1 left out" in msg, msg
+    assert len(MS["AAM-many"]["emailAddresses"]) == 3 and len(G["people/c-many"]["emailAddresses"]) == 4
+    assert cleanup._noted("done", []) == "done" and cleanup._noted("", ["x"]) == ""
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -12,6 +12,7 @@
 """
 import base64
 import contextlib
+import contextvars
 import json
 import logging
 import threading
@@ -41,7 +42,9 @@ CREATE TABLE IF NOT EXISTS bin(
 
 _lock = threading.Lock()          # whole-account jobs (restore from the bin, label delete)
 _locks, _locks_guard = {}, threading.Lock()
-_scope = threading.local()
+# "test contacts only" for the code inside `with test_only():`. A context variable, not a thread-local:
+# par.run_all hands the caller's context to its workers, so the limit also holds in their threads.
+_test_only = contextvars.ContextVar("contact_sync_test_only", default=False)
 
 
 @contextlib.contextmanager
@@ -86,19 +89,25 @@ def mode():
 
 
 class test_only:
-    """`with writer.test_only():` limits writes to test contacts whatever the mode (API-key calls)."""
+    """`with writer.test_only():` limits writes to test contacts whatever the mode (API-key calls).
+    It also holds in the worker threads that par.run_all starts from inside the block."""
     def __enter__(self):
-        _scope.test_only = True
+        self._token = _test_only.set(True)
 
     def __exit__(self, *exc):
-        _scope.test_only = False
+        _test_only.reset(self._token)
+
+
+def tests_only():
+    """True when only "Contact-Sync Test..." contacts may be written: write mode "test", or inside test_only()."""
+    return mode() == "test" or _test_only.get()
 
 
 def _check(*names):
     m = mode()
     if m == "off":
         raise Refused("Writing is off (Settings → Write mode).")
-    if m == "test" or getattr(_scope, "test_only", False):
+    if m == "test" or _test_only.get():
         bad = [n for n in names if not (n or "").startswith(TEST_PREFIX)]
         if bad:
             raise Refused(f"Write mode is “test”: only contacts named “{TEST_PREFIX}…” can be changed "
@@ -225,6 +234,9 @@ def update(members, rec, action="edit", note=""):
                 after, warn = _send(m["side"], m["id"], rec=rec, base=raw)
             except Exception as e:
                 store.x("UPDATE versions SET note=? WHERE id=?", (f"{note} FAILED: {e}"[:400], vid))
+                # the sync tries a failed write again on every run: keep only the newest failed try
+                store.x("DELETE FROM versions WHERE side=? AND cid=? AND action=? AND id<? AND after IS NULL "
+                        "AND note LIKE '% FAILED: %'", (m["side"], m["id"], action, vid))
                 _notify(upserted=upserted)
                 raise _partial(done, m["side"], e) from None
             store.x("UPDATE versions SET after=? WHERE id=?", (json.dumps(after), vid))
@@ -290,7 +302,7 @@ def delete(members, also_saved=None, note=""):
                         else:
                             google.delete_person(m["id"])
                 except Exception as e:
-                    store.x("UPDATE versions SET note=? WHERE id=?", (f"recycle bin #{bin_id} FAILED: {e}"[:400], vid))
+                    _failed_delete(bin_id, vid, m, removed, note, e)
                     raise _partial(done, m["side"], e) from None
                 done.append(m["side"])
                 removed.append((m["side"], m["id"]))
@@ -298,6 +310,19 @@ def delete(members, also_saved=None, note=""):
         finally:
             _notify(removed=removed)
         return bin_id
+
+
+def _failed_delete(bin_id, vid, m, removed, note, e):
+    """A delete stopped part-way. The recycle-bin row is written before anything is removed, so a copy
+    always exists first. If nothing was deleted after all, the row goes away again: it must not offer to
+    restore a contact that is still there. If one account was done and the other not, the row stays: it
+    holds the only copy of the side that is gone."""
+    store.x("UPDATE versions SET note=? WHERE id=?", (f"{note + ' ' if note else ''}delete FAILED: {e}"[:400], vid))
+    # the sync tries a failed delete again on every run: keep only the newest failed try
+    store.x("DELETE FROM versions WHERE side=? AND cid=? AND action='delete' AND id<? AND after IS NULL "
+            "AND note LIKE '%delete FAILED: %'", (m["side"], m["id"], vid))
+    if not removed:
+        store.x("DELETE FROM bin WHERE id=?", (bin_id,))
 
 
 def restore_bin(bin_id):

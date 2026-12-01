@@ -178,8 +178,8 @@ def combine_recs(recs, region="US"):
             if model.addr_line(a).lower() not in [model.addr_line(x).lower() for x in addr]:
                 addr.append(a)
         n = (r.get("notes") or "").strip()
-        if n and not any(n in x or x in n for x in notes):
-            notes = [x for x in notes if x not in n] + [n]
+        if n and not any(n in x for x in notes):                 # not already inside a note that is kept
+            notes = [x for x in notes if x not in n] + [n]       # it replaces shorter notes it contains
     out.update(emails=emails, phones=phones, addr=addr, notes="\n\n".join(notes))
     return out
 
@@ -564,6 +564,12 @@ def _fresh(m):
     return raw, c
 
 
+def _noted(text, warns):
+    """The result line plus what the writer could not keep (Outlook holds 3 emails, one address of a kind...)."""
+    warns = list(dict.fromkeys(w for w in warns or [] if w))
+    return text + (". Note: " + "; ".join(warns) if text and warns else "")
+
+
 def _delete_person(item):
     """The whole person (every copy, both accounts) to the recycle bin; restorable from there."""
     alive, who = [], list(item.get("person") or item["members"])
@@ -593,8 +599,8 @@ def _do_tidy(item, region, _names):
     rec, reasons, _ = tidy(c, region)
     if not reasons:
         return ""
-    writer.update([m], rec, action="cleanup", note="cleanup: " + "; ".join(reasons))
-    return "; ".join(reasons)
+    warns = writer.update([m], rec, action="cleanup", note="cleanup: " + "; ".join(reasons))
+    return _noted("; ".join(reasons), warns)
 
 
 def _do_combine(item, region, _names):
@@ -615,29 +621,18 @@ def _do_combine(item, region, _names):
             extra.append(m)
         else:
             keepers[m["side"]] = m
-    writer.update(list(keepers.values()), rec, action="cleanup", note="cleanup: combined copies")
+    warns = writer.update(list(keepers.values()), rec, action="cleanup", note="cleanup: combined copies")
     for m in extra:
         writer.delete([m], note="cleanup: merged into another copy")
     if len(keepers) == 2:
         ms_raw, _ = _fresh(keepers["microsoft"])
         g_raw, _ = _fresh(keepers["google"])
         sync._new_link(ms_raw, g_raw)
-    return (f"combined {len(fresh)} copies" + (f", {len(extra)} sent to the recycle bin" if extra else "")
-            + (", linked for sync" if len(keepers) == 2 else ""))
+    return _noted(f"combined {len(fresh)} copies" + (f", {len(extra)} sent to the recycle bin" if extra else "")
+                  + (", linked for sync" if len(keepers) == 2 else ""), warns)
 
 
-def _street_key(a):
-    """Street + suite/unit, ignoring capitals, punctuation, spelling ('Drive' = 'Dr', 'Suite' = 'Ste') and where
-    the unit was written ('Ste K 1 Example St', '1 Example St Ste K' and '1 Example St' / 'Ste K' are one place)."""
-    lines = [ln.strip() for ln in (a.get("street") or "").replace("\r", "").split("\n") if ln.strip()]
-    if not lines:
-        return ""
-    core, unit = addr.split_unit(lines[0])
-    if not unit:
-        unit = next((ln for ln in lines[1:] if addr.UNIT_RE.fullmatch(ln)), "")
-    key = " ".join(addr._street_words(core))
-    return key + (" | " + " ".join(addr._street_words(unit)) if unit and key else "") if key else \
-        " ".join(addr._street_words(unit))
+_street_key = addr.street_key          # one place, however it was typed
 
 
 def _no_clash(a, b):
@@ -656,7 +651,7 @@ def _do_address(item, region, _names):
         new["region"] = addr.state_code(new["region"])
     if choice.get("mode") == "delete_contact":
         return _delete_person(item)
-    done = []
+    done, warns = [], []
     for m in item["members"]:
         try:
             raw, c = _fresh(m)
@@ -673,7 +668,7 @@ def _do_address(item, region, _names):
             continue
         if choice.get("mode") == "remove":             # the owner chose to delete this address
             rec["addr"] = [a for a in rec["addr"] if all(a is not x for x in targets)]
-            writer.update([m], rec, action="cleanup", note="cleanup: address removed")
+            warns += writer.update([m], rec, action="cleanup", note="cleanup: address removed")
             done.append(LABEL[m["side"]])
             continue
         keep, extra = targets[0], targets[1:]          # once fixed they'd be the same address: keep one
@@ -681,11 +676,11 @@ def _do_address(item, region, _names):
             continue
         keep.update(new)
         rec["addr"] = [a for a in rec["addr"] if all(a is not x for x in extra)]
-        writer.update([m], rec, action="cleanup", note="cleanup: address fixed")
+        warns += writer.update([m], rec, action="cleanup", note="cleanup: address fixed")
         done.append(LABEL[m["side"]])
     if choice.get("mode") == "remove":
-        return f"address removed from {' and '.join(done)}" if done else ""
-    return f"address updated in {' and '.join(done)}" if done else ""
+        return _noted(f"address removed from {' and '.join(done)}" if done else "", warns)
+    return _noted(f"address updated in {' and '.join(done)}" if done else "", warns)
 
 
 def _do_shared(item, region, names):
@@ -697,7 +692,7 @@ def _do_shared(item, region, names):
         return _do_shared_ok(item, region)
     if choice.get("mode") != "strip" or not choice.get("people"):
         return ""
-    done = []
+    done, warns = [], []
     for idx in choice["people"]:
         person = item["people"][idx]
         for m in person["members"]:
@@ -716,15 +711,16 @@ def _do_shared(item, region, names):
                 if len(keep) == len(rec["emails"]):
                     continue
                 rec["emails"] = keep
-            writer.update([m], rec, action="cleanup", note=f"cleanup: removed shared {item['kind_of']} {item['shown']}")
+            warns += writer.update([m], rec, action="cleanup",
+                                   note=f"cleanup: removed shared {item['kind_of']} {item['shown']}")
         done.append(person["name"])
-    return f"removed {item['shown']} from {', '.join(done)}" if done else ""
+    return _noted(f"removed {item['shown']} from {', '.join(done)}" if done else "", warns)
 
 
 def _do_shared_ok(item, region):
     """The owner says the shared phone/email is right (married couple, household): remember it so it isn't
     asked again, and label a shared phone Home on every copy."""
-    relabelled = 0
+    relabelled, warns = 0, []
     if item["kind_of"] == "phone":
         for m in item["members"]:
             try:
@@ -738,12 +734,12 @@ def _do_shared_ok(item, region):
                 continue
             for p in hit:
                 p["type"] = "home"
-            writer.update([m], rec, action="cleanup", note=f"cleanup: {item['shown']} labelled Home (shared)")
+            warns += writer.update([m], rec, action="cleanup", note=f"cleanup: {item['shown']} labelled Home (shared)")
             relabelled += 1
     store.x("INSERT OR REPLACE INTO shared_ok(kind, value, people, ts) VALUES(?,?,?,?)",
             (item["kind_of"], item["value"], _people_key(p["name"] for p in item["people"]), time.time()))
-    return (f"kept {item['shown']} as shared" + (f", labelled Home on {relabelled} copies" if relabelled else "")
-            + "; won't be asked again")
+    return _noted(f"kept {item['shown']} as shared" + (f", labelled Home on {relabelled} copies" if relabelled else "")
+                  + "; won't be asked again", warns)
 
 
 def _do_copy(item, region, _names):
@@ -751,14 +747,15 @@ def _do_copy(item, region, _names):
     raw, c = _fresh(m)
     rec, _, _ = tidy(c, region)
     other = sync.OTHER[m["side"]]
+    warns = []
     if tidy(c, region)[1]:                               # tidy the original too, so both match
-        writer.update([m], rec, action="cleanup", note="cleanup: tidy before copying")
+        warns += writer.update([m], rec, action="cleanup", note="cleanup: tidy before copying")
         raw, c = _fresh(m)
-    ids, _ = writer.create(rec, sides=(other,), action="cleanup", note=f"cleanup: copied from {LABEL[m['side']]}")
+    ids, made_warns = writer.create(rec, sides=(other,), action="cleanup", note=f"cleanup: copied from {LABEL[m['side']]}")
     made, _ = _fresh({"side": other, "id": ids[other]})
     pair = {m["side"]: raw, other: made}
     sync._new_link(pair["microsoft"], pair["google"])
-    return f"copied to {LABEL[other]} and linked"
+    return _noted(f"copied to {LABEL[other]} and linked", warns + [f"{LABEL[other]}: {w}" for w in made_warns])
 
 
 def _do_label(item, region, _names):

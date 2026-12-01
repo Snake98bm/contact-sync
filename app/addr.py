@@ -143,12 +143,19 @@ def split_street(a):
     return a
 
 
+def in_us(a):
+    """No country given, or the United States. Anything else is a foreign address: a five-digit postal
+    code there is no ZIP (10115 is Berlin, not New York), and the US lookups know nothing about it."""
+    country = (a.get("country") or "").lower().strip().strip(".")
+    return not country or country in COUNTRY_WORDS
+
+
 def offline_fix(a):
     """Split a crammed street, state as a 2-letter code, state from ZIP. Returns a new dict."""
     a = split_street(a)
     if a.get("region"):
         a["region"] = state_code(a["region"])
-    if not a.get("region") and a.get("postal"):
+    if not a.get("region") and a.get("postal") and in_us(a):
         a["region"] = zip_state(a["postal"])
     if (a.get("country") or "").lower().strip(".") in COUNTRY_WORDS:
         a["country"] = "United States"
@@ -170,6 +177,20 @@ def split_unit(line):
     if not m:
         return (line or "").strip(), ""
     return (line[:m.start()] + " " + line[m.end():]).strip(" ,"), m.group(0).strip(" ,")
+
+
+def street_key(a):
+    """Street + suite/unit, ignoring capitals, punctuation, spelling ('Drive' = 'Dr', 'Suite' = 'Ste') and where
+    the unit was written ('Ste K 1 Example St', '1 Example St Ste K' and '1 Example St' / 'Ste K' are one place)."""
+    lines = [ln.strip() for ln in (a.get("street") or "").replace("\r", "").split("\n") if ln.strip()]
+    if not lines:
+        return ""
+    core, unit = split_unit(lines[0])
+    if not unit:
+        unit = next((ln for ln in lines[1:] if UNIT_RE.fullmatch(ln)), "")
+    key = " ".join(_street_words(core))
+    return key + (" | " + " ".join(_street_words(unit)) if unit and key else "") if key else \
+        " ".join(_street_words(unit))
 
 
 def variants(core):
@@ -346,6 +367,8 @@ def fix(a, lookup=True, zip_city=None, city_zip=None, osm_lookup=False):
     a, how, confident, po_box = _street_extras(a)
     before = dict(a)
     a = offline_fix(a)
+    if not in_us(a):
+        lookup = osm_lookup = False          # the Census Bureau and the US-only OpenStreetMap search can't know it
     lines = [ln.strip() for ln in (a.get("street") or "").replace("\r", "").split("\n") if ln.strip()]
     if len(lines) >= 2 and re.fullmatch(r"\d+[A-Za-z]?(?:-\d+)?", lines[0]) and re.match(r"[A-Za-z]", lines[1]):
         a["street"] = "\n".join([f"{lines[0]} {lines[1]}"] + lines[2:])     # "924" / "N Example" on two lines

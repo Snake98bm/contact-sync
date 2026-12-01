@@ -123,6 +123,12 @@ def _site():
     return host, {f"https://{host}{port}"}
 
 
+# The largest request body that is read. A body is never cut short: a form that arrives without its tail
+# would be applied as if the rest were unticked or empty.
+MAX_POST = 64 * 1024                    # anyone: sign-in, setup, passkey and API calls
+MAX_FORM_POST = 2 * 1024 * 1024         # signed in: settings, the edit form (a contact's notes can be long)
+MAX_CLEANUP_POST = 16 * 1024 * 1024     # signed in: the Cleanup form carries every row of the plan
+
 # reachable without signing in
 OPEN_PATHS = {"/login", "/setup", "/cert", "/ca.crt", "/auth/login/options", "/auth/login",
               "/auth/register/options", "/auth/register", "/setup/password", "/login/password"}
@@ -204,7 +210,42 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _safe_next(nxt):
-        return nxt if nxt.startswith("/") and not nxt.startswith("//") and "\\" not in nxt else "/"
+        """Where to go after signing in: a plain path on this site, or "/". Anything else is refused: another
+        site ("//host", "/\\host"), and tabs or line breaks, which browsers drop (so "/<tab>/host" is "//host")
+        and which would also break out of the Location header."""
+        ok = isinstance(nxt, str) and len(nxt) <= 200 and re.fullmatch(r"/(?!/)[A-Za-z0-9_\-./]*", nxt)
+        return nxt if ok else "/"
+
+    def _body(self, path):
+        """The whole request body, or None when it was refused (the answer is sent already)."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        limit = MAX_POST
+        if n > limit and self._signed_in():
+            limit = MAX_CLEANUP_POST if path == "/cleanup/apply" else MAX_FORM_POST
+        if n < 0 or n > limit:
+            self.close_connection = True
+            if 0 < n <= MAX_CLEANUP_POST:   # take it off the wire first, or the browser shows a dropped connection
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            if n < 0:
+                self._send(400, "Bad request", "text/plain")
+            elif not self._gate(path):      # signed out: the sign-in redirect is the answer
+                self._send(413, f"That is more than this page accepts ({limit // 1024} KB). Nothing was changed.",
+                           "text/plain")
+            return None
+        raw = self.rfile.read(n) if n else b""
+        if len(raw) != n:                   # the connection ended early: never act on part of a form
+            self.close_connection = True
+            self._send(400, "The request arrived incomplete. Nothing was changed.", "text/plain")
+            return None
+        return raw
 
     def do_GET(self):
         if self._canonical():
@@ -425,6 +466,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not cleanup.start_plan():
                         return back("error", "A plan is already being built, or the cleanup is running.")
                     return self._redirect("/cleanup")
+                if f("form_end") != "1":        # the form's last field: without it, part of the form is missing
+                    return back("error", "The form arrived incomplete, so nothing was changed. Reload the page "
+                                         "and try again.")
                 plan_id = int(f("plan_id"))
                 selected = cleanup.choices_from_form(plan_id, f, form_all)
                 if not selected:
@@ -519,8 +563,9 @@ class Handler(BaseHTTPRequestHandler):
         if self._canonical():
             return
         path = urllib.parse.urlparse(self.path).path
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(min(n, 65536)) if n else b""
+        raw = self._body(path)
+        if raw is None:
+            return
         if self._gate(path):
             return
         if path.startswith("/auth/"):
@@ -531,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json({"error": "bad request"}, 400)
             return self._passkey_post(path, body)
-        form = urllib.parse.parse_qs(raw.decode(), keep_blank_values=True)
+        form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
         f = lambda k: form.get(k, [""])[0]
         if path == "/logout":
             return self._redirect("/login", auth.clear_cookie(self.secure))
