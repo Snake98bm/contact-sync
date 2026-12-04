@@ -1,5 +1,5 @@
 """Contact Sync: backs up Microsoft 365 and Google contacts and reports what a cleanup would do.
-This build is read-only (see net.py)."""
+Writes go only through writer.py and the write guard in net.py."""
 import datetime as dt
 import json
 import logging
@@ -692,7 +692,7 @@ def main():
     if not os.path.exists(store.SETTINGS_PATH):
         store.save_settings(store.load_settings())
     runner.load_latest()
-    log.info("contact-sync %s (read-only): HTTP :%d%s. Microsoft %s, Google %s, API key %s", VERSION, PORT,
+    log.info("contact-sync %s: HTTP :%d%s. Microsoft %s, Google %s, API key %s", VERSION, PORT,
              f", HTTPS :{HTTPS_PORT}" if TLS_ON else "",
              "configured" if msgraph.configured() else "NOT CONFIGURED",
              "configured" if google.configured() else "NOT CONFIGURED", "on" if auth.API_KEY else "off")

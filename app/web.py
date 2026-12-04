@@ -217,7 +217,9 @@ def _account_card(title, st, start_url, setup_hint):
     out = [f'<div class="card pad"><div class="bar" style="justify-content:space-between"><b>{esc(title)}</b>'
            f'{pill(label, cls)}</div>']
     if st.get("account"):
-        out.append(f'<p class="muted small">{esc(st["account"])}</p>')
+        out.append(f'<p class="small">Account: <b class="break">{esc(st["account"])}</b></p>')
+    elif st.get("note"):
+        out.append(f'<p class="small" style="color:var(--warn)">{esc(st["note"])}</p>')
     if st["state"] == "unconfigured":
         out.append(f'<p class="small">{esc(setup_hint)}</p>')
     else:
@@ -406,9 +408,11 @@ def signin_google(url, error=""):
     if error:
         b.append(f'<div class="banner err">{esc(error)}</div>')
     b.append(f"""<p>1. <a href="{esc(url)}" target="_blank" rel="noopener">Open Google sign-in</a> (new tab) and sign
-in with your Google account.</p>
+in with the Google account that holds your contacts. If contact-sync is already linked to one, use that
+same account: a different one is refused.</p>
 <p>2. Google warns that it hasn't verified this app. That's expected for your own app: click <b>Advanced</b>, then
-<b>Go to contact-sync (unsafe)</b>, then allow access to your contacts.</p>
+<b>Go to contact-sync (unsafe)</b>, then allow access to your contacts and to see your email address (only used to show which account is
+linked).</p>
 <p>3. The tab ends on a page that won't load, with an address starting <code>http://localhost/?state=</code>.
 Copy that whole address from the address bar and paste it here:</p>
 <form method="post" action="/signin/google"><input type="url" class="wide" name="pasted" required

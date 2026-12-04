@@ -21,6 +21,10 @@ import store
 log = logging.getLogger("google")
 
 SCOPE = "https://www.googleapis.com/auth/contacts"
+# Only to show which Google account is linked (its email address). Asked since 0.14.4; an older sign-in
+# lacks it until "Sign in again".
+EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
+USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 PEOPLE = "https://people.googleapis.com/v1"
@@ -63,7 +67,7 @@ def start_login():
     _pending.clear()
     _pending[state] = verifier
     return AUTH_URL + "?" + urllib.parse.urlencode({
-        "client_id": cid, "redirect_uri": REDIRECT, "response_type": "code", "scope": SCOPE,
+        "client_id": cid, "redirect_uri": REDIRECT, "response_type": "code", "scope": f"{SCOPE} {EMAIL_SCOPE}",
         "access_type": "offline", "prompt": "consent", "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256"})
 
@@ -100,13 +104,20 @@ def finish_login(pasted):
         return "Google didn't return a refresh token. Remove contact-sync's access in your Google account and try again."
     if SCOPE not in tok.get("scope", ""):
         return "The contacts permission wasn't granted. Sign in again and tick the contacts box."
-    _save(tok, signed_in=time.time())
     try:
-        me = get(f"{PEOPLE}/people/me?personFields=emailAddresses")
-        account = next((e["value"] for e in me.get("emailAddresses", [])), None)
-        store.save_token("google", {**store.load_tokens()["google"], "account": account})
+        person, email = whoami(tok["access_token"])
     except Exception as e:
-        log.warning("signed in, but reading the account name failed: %s", e)
+        log.warning("signed in, but reading the account failed: %s", e)
+        person, email = None, None
+    before = _linked_person()
+    if before and person and before != person:
+        log.warning("Google sign-in refused: a different account than the linked one")
+        return (f"That is a different Google account ({email or 'unknown email'}) from the one contact-sync is "
+                "linked to, so nothing was changed. Sign in with the linked account, or first use "
+                "Settings > Forget Google sign-in if you really want to switch accounts.")
+    _save(tok, signed_in=time.time())
+    t = store.load_tokens()["google"]
+    store.save_token("google", {**t, "account": email or t.get("account"), "person": person or t.get("person")})
     log.info("Google sign-in complete")
     return ""
 
@@ -117,7 +128,8 @@ def _save(tok, signed_in=None):
         "access_token": tok["access_token"],
         "refresh_token": tok.get("refresh_token") or old.get("refresh_token"),
         "expires": time.time() + int(tok.get("expires_in", 3600)) - 120,
-        "account": old.get("account"), "signed_in": signed_in or old.get("signed_in")})
+        "account": old.get("account"), "person": old.get("person"),
+        "signed_in": signed_in or old.get("signed_in")})
 
 
 _refresh_lock = threading.Lock()
@@ -145,6 +157,33 @@ def access_token():
         t.pop("broken", None)
         store.save_token("google", t)
         return t["access_token"]
+
+
+def whoami(token):
+    """(Google person id, email address or None) of the account a token belongs to. The id comes from
+    people/me (works with the contacts permission alone); the email needs the email permission."""
+    h = {"Authorization": f"Bearer {token}"}
+    me = net.request("GET", f"{PEOPLE}/people/me?personFields=emailAddresses", headers=h)
+    person = me.get("resourceName") or None
+    email = next((e.get("value") for e in me.get("emailAddresses", []) if e.get("value")), None)
+    if not email:
+        try:
+            email = net.request("GET", USERINFO, headers=h).get("email") or None
+        except net.HttpError:      # an older sign-in without the email permission
+            pass
+    return person, email
+
+
+def _linked_person():
+    """The person id of the account signed in now (asked live, so sign-ins from before 0.14.4 are covered
+    too), or the saved one when the old sign-in no longer works. None when nothing is linked."""
+    t = store.load_tokens().get("google") or {}
+    if not t.get("refresh_token"):
+        return None
+    try:
+        return whoami(access_token())[0] or t.get("person")
+    except Exception:
+        return t.get("person")
 
 
 def get(url):
@@ -257,4 +296,8 @@ def status():
         return {"state": "signed_out"}
     if t.get("broken"):
         return {"state": "broken", "account": t.get("account"), "error": t["broken"]}
+    if not t.get("account"):
+        return {"state": "ok", "account": None,
+                "note": "Account email not known: this sign-in is from before 0.14.4. Click Sign in again "
+                        "(with the same Google account) to show it."}
     return {"state": "ok", "account": t.get("account")}
