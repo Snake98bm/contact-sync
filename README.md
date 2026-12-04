@@ -57,7 +57,8 @@ A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchang
 
 1. [console.cloud.google.com](https://console.cloud.google.com): new project, enable **People API**.
 2. **Google Auth Platform** > Get started: External audience.
-3. **Data access**: add the scope `https://www.googleapis.com/auth/contacts`.
+3. **Data access**: add the scopes `https://www.googleapis.com/auth/contacts` and
+   `https://www.googleapis.com/auth/userinfo.email` (the second only shows which account is linked).
 4. **Branding**: a home page and privacy policy link (this repo and its `PRIVACY.md` are fine).
 5. **Audience** > **Publish app** so it says *In production*. In *Testing*, Google ends the sign-in
    every 7 days. You'll see an "unverified app" warning when signing in; that's expected for your own app.
@@ -105,7 +106,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.14.3 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
+docker run --rm --entrypoint sh local/contact-sync:0.14.4 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.

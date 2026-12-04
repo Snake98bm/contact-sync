@@ -201,4 +201,7 @@ def status():
         return {"state": "signed_out"}
     if t.get("broken"):
         return {"state": "broken", "account": t.get("account"), "error": t["broken"]}
+    if not t.get("account"):
+        return {"state": "ok", "account": None,
+                "note": "Account email not known. Click Sign in again (with the same account) to show it."}
     return {"state": "ok", "account": t.get("account")}
