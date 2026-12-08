@@ -99,7 +99,7 @@ def test_switch_after_forget():
 
 def test_microsoft_note():
     store.save_token("microsoft", {"access_token": "a", "refresh_token": "r", "expires": 0, "account": None})
-    msgraph.CLIENT_ID = "x"
+    msgraph.MAIN.client_id = "x"
     st = msgraph.status()
     assert st["state"] == "ok" and st["account"] is None and st["note"]
     store.save_token("microsoft", {"access_token": "a", "refresh_token": "r", "expires": 0,

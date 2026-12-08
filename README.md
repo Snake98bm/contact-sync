@@ -67,6 +67,24 @@ mailbox) and keep its contacts in Google:
   `MS_TENANT=organizations`; that organization may have to approve the app.
 - Run it as its own container (own data folder) next to a two-way one if you need both.
 
+### Optional: a work account copied into Google (`WORK_MS_CLIENT_ID`)
+
+A second Microsoft 365 account (for example your work mailbox) can be added to the same app. It is only
+ever **read** (`Contacts.Read`) and its contacts are copied one way into Google before each sync run; the
+two-way sync then carries them on to your main Microsoft 365 account.
+
+1. Register an app (any tenant you manage) with **Multiple Entra ID tenants**, **Allow public client flows**
+   = Yes, and delegated Graph permissions `Contacts.Read` and `offline_access`. If the work organization
+   doesn't let users approve apps, an admin there approves it once.
+2. Set `WORK_MS_CLIENT_ID` to its client id (and `WORK_MS_TENANT` if not `organizations`), redeploy, and
+   sign in from the **Work account** card on the dashboard.
+
+What it does: new work contacts are created in Google, or linked to the same person you already have
+(work emails/phones/addresses are added and empty fields filled; your own data is not overwritten).
+Changes in the work account go to Google; edits in Google stay there. A work contact that is deleted
+removes the Google copy only if this app made it. A Google copy you delete is never copied again.
+In write mode "test" only "Contact-Sync Test…" contacts are copied.
+
 ### 2. Google (Cloud project + OAuth client)
 
 1. [console.cloud.google.com](https://console.cloud.google.com): new project, enable **People API**.
@@ -120,7 +138,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.15.0 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
+docker run --rm --entrypoint sh local/contact-sync:0.16.0 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.
