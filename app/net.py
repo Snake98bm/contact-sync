@@ -7,6 +7,7 @@ Anything else raises before it leaves the container.
 """
 import contextlib
 import json
+import os
 import re
 import threading
 import time
@@ -17,6 +18,13 @@ import urllib.request
 from version import VERSION
 
 USER_AGENT = f"contact-sync/{VERSION}"
+
+# ONE_WAY=microsoft-to-google: Microsoft 365 is only ever read (e.g. a work account); its contacts are
+# copied to Google and kept up to date there, and nothing is written to Microsoft 365, whatever happens.
+ONE_WAY = os.environ.get("ONE_WAY", "").strip().lower()
+if ONE_WAY not in ("", "microsoft-to-google"):
+    raise SystemExit(f"ONE_WAY={ONE_WAY!r} is not understood: use microsoft-to-google or leave it empty")
+READ_ONLY_SIDES = {"microsoft"} if ONE_WAY else set()
 
 # POSTs that are allowed: signing in and refreshing tokens. Nothing that touches contacts.
 ALLOWED_POST_PREFIXES = (
@@ -107,6 +115,8 @@ def _serial(method, url):
 def check_allowed(method, url):
     if method == "GET":
         return
+    if "microsoft" in READ_ONLY_SIDES and urllib.parse.urlsplit(url).netloc == "graph.microsoft.com":
+        raise WriteBlocked(f"write refused (one-way sync, Microsoft 365 is only read): {method} {url.split('?')[0]}")
     if method == "POST" and url.startswith(ALLOWED_POST_PREFIXES):
         return
     if getattr(_write, "on", False) and any(m == method and re.fullmatch(p, url) for m, p in WRITE_PATTERNS):

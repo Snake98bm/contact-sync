@@ -22,6 +22,12 @@ Each run reads both accounts and, per link:
 New contacts are created on the other side, or linked when a matching unlinked contact is there.
 Every write goes through writer.py: the write mode applies ("test" = only "Contact-Sync Test..."
 contacts sync) and every change keeps a copy first.
+
+One-way (ONE_WAY=microsoft-to-google, e.g. a work account): Microsoft 365 is only read. At the start only
+the Google contacts are marked seen, so every Microsoft 365 contact is copied to Google (or linked to the
+same person there). Changes and deletes in Microsoft 365 go to Google; changes in Google stay there until
+that field changes in Microsoft 365; a contact deleted in Google is just unlinked (not recreated); contacts
+new in Google are left alone.
 """
 import json
 import logging
@@ -43,6 +49,10 @@ log = logging.getLogger("sync")
 SIDES = ("microsoft", "google")
 OTHER = {"microsoft": "google", "google": "microsoft"}
 LABEL = {"microsoft": "Microsoft 365", "google": "Google"}
+
+
+def one_way():
+    return "microsoft" in net.READ_ONLY_SIDES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS links(
@@ -294,8 +304,10 @@ def start():
                 n += 1
         now = time.time()
         with store.connect() as db:
+            # one-way: Microsoft 365 contacts stay unseen, so the first run copies (or links) every one of them
+            seen_sides = ("google",) if one_way() else SIDES
             db.executemany("INSERT OR IGNORE INTO seen(side, id, ts) VALUES(?,?,?)",
-                           [(s, cid, now) for s in SIDES for cid in data[s]])
+                           [(s, cid, now) for s in seen_sides for cid in data[s]])
         s = store.load_settings()
         s["sync_enabled"] = True
         store.save_settings(s)
@@ -353,6 +365,12 @@ def run(trigger="schedule", allow_deletes=False):
         moved = _relink(gone, data, names, c, lines)        # still there under a new id: not a delete
         gone = [(lk, m) for lk, m in gone if lk["id"] not in moved]
         to_delete = [(lk, m[0]) for lk, m in gone if len(m) == 1]
+        if one_way():               # deleted in Google: Microsoft 365 is never changed, the pair is just unlinked
+            for lk, s in [x for x in to_delete if x[1] == "google"]:
+                store.x("DELETE FROM links WHERE id=?", (lk["id"],))
+                store.x("INSERT OR IGNORE INTO seen(side, id, ts) VALUES(?,?,?)", ("microsoft", lk["ms_id"], time.time()))
+                lines.append(f"Unlinked “{lk['name']}”: deleted in Google (Microsoft 365 is only read, it is not copied again)")
+            to_delete = [x for x in to_delete if x[1] != "google"]
         max_del = int(store.load_settings().get("sync_max_deletes", 10))
         if len(to_delete) > max_del and not allow_deletes:
             blocked = (f"{len(to_delete)} linked contacts were deleted on one side (more than {max_del}). "
@@ -455,6 +473,12 @@ def _merge(lk, a, b, test, c, lines):
     region = store.load_settings().get("default_region", "US")
     to_a, to_b = dict(ra), dict(rb)
     conflicts = []
+    if one_way():
+        # Microsoft 365 is the source: its changed fields go to Google; Google's own edits are kept there
+        # (until that field changes in Microsoft 365) and never sent back
+        for f in sorted(ca):
+            to_b[f] = _copied(f, ra[f], base_a.get(f), rb[f], region)
+        ca, cb = set(), set()
     for f in sorted(ca | cb):
         if f in ca and f not in cb:
             to_b[f] = _copied(f, ra[f], base_a.get(f), rb[f], region)
@@ -511,6 +535,8 @@ def _new_contacts(data, names, test, c, lines, folder_ids=frozenset()):
         for cid, raw in data[side].items():
             if (side, cid) in seen or (side, cid) in linked:
                 continue
+            if one_way() and side == "google":
+                continue                        # one-way: nothing new is copied from Google
             new = common(side, raw, names)
             if test and not is_test(new["name"]):
                 c["skipped"] += 1

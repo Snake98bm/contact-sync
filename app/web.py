@@ -5,6 +5,8 @@ import re
 import time
 import urllib.parse
 
+import net
+
 from version import VERSION
 
 CSS = """
@@ -242,8 +244,11 @@ def dashboard(ms, gg, job, report, last_run, next_backup, api_on):
         b.append(f'<div class="banner" id="prog">{esc(job["step"])}…</div>')
     if job.get("error"):
         b.append(f'<div class="banner err">Last run failed: {esc(job["error"])}</div>')
+    if net.ONE_WAY:
+        b.append('<div class="banner">One-way sync: Microsoft 365 contacts are copied to Google and kept up to '
+                 'date there. Microsoft 365 is only read: nothing is ever changed in it.</div>')
     b.append('<div class="grid2">')
-    b.append(_account_card("Microsoft 365", ms, "/signin/microsoft",
+    b.append(_account_card("Microsoft 365" + (" (read only)" if net.ONE_WAY else ""), ms, "/signin/microsoft",
                            "Set MS_CLIENT_ID (and MS_TENANT) in the stack's environment, then redeploy."))
     b.append(_account_card("Google Contacts", gg, "/signin/google",
                            "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the stack's environment, then redeploy."))

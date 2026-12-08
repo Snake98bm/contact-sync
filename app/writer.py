@@ -114,6 +114,12 @@ def _check(*names):
                           f"(not “{bad[0]}”). Switch to “on” in Settings.")
 
 
+def _writable(*sides):
+    ro = [s for s in sides if s in net.READ_ONLY_SIDES]
+    if ro:
+        raise Refused(f"{SIDE_NAME[ro[0]]} is only read here (one-way sync): nothing is changed there.")
+
+
 def _notify(removed=(), upserted=()):
     if listener:
         try:
@@ -146,6 +152,7 @@ def _send(side, cid, rec=None, base=None, raw=None):
     """One write. rec: edit merged onto base (the current raw). raw: a saved copy written back as
     it was. cid None = create. Returns (raw after, warnings)."""
     warn = []
+    _writable(side)
     with net.writes_allowed():
         if side == "microsoft":
             if raw is not None:
@@ -197,6 +204,8 @@ def _image_type(data):
 
 def put_photo(side, cid, data):
     """Upload a photo (inside the write guard). Errors are returned as a warning text, not raised."""
+    if side in net.READ_ONLY_SIDES:
+        return ""
     try:
         with net.writes_allowed():
             if side == "microsoft":
@@ -224,6 +233,7 @@ def _partial(done, side, e):
 def update(members, rec, action="edit", note=""):
     """Write an edited record to every copy of a person (one per side). Returns warnings."""
     _one_per_side(members)
+    _writable(*[m["side"] for m in members])
     with _hold(members):
         fresh = [(m, *_fresh(m)) for m in members]
         _check(model.display_name(rec), *[c["name"] for _, _, c in fresh])
@@ -250,6 +260,7 @@ def update(members, rec, action="edit", note=""):
 
 def create(rec, sides=("microsoft", "google"), action="create", note=""):
     """Create the contact on the given sides. Returns ({side: new id}, warnings)."""
+    _writable(*sides)
     with _hold([]):                 # a new contact: nothing existing to guard
         _check(model.display_name(rec))
         ids, warnings, upserted, batch = {}, [], [], uuid.uuid4().hex
@@ -274,6 +285,7 @@ def delete(members, also_saved=None, note=""):
     also_saved: {side: [raw]} for a copy that is already gone (sync: deleted in the other account),
     so the bin holds both sides."""
     also_saved = also_saved or {}
+    _writable(*[m["side"] for m in members])
     with _hold(members):
         fresh = [(m, *_fresh(m)) for m in members]
         _check(*[c["name"] for _, _, c in fresh])
@@ -424,6 +436,7 @@ def restore_version(version_id, members):
 
 def patch_graph(cid, patch, name, note=""):
     """Change Outlook-only properties (e.g. categories) on one Microsoft contact, keeping a copy first."""
+    _writable("microsoft")
     with _hold([{"side": "microsoft", "id": cid}]):
         _check(name)
         raw = msgraph.get_contact(cid)
