@@ -233,7 +233,7 @@ def _account_card(title, st, start_url, setup_hint):
     return "".join(out)
 
 
-def dashboard(ms, gg, job, report, last_run, next_backup, api_on):
+def dashboard(ms, gg, job, report, last_run, next_backup, api_on, work=None, work_run=None):
     b = ['<div class="bar" style="justify-content:space-between"><div><h1>Dashboard</h1>'
          f'<p class="sub">Next backup: <b>{esc(next_backup)}</b></p></div>']
     can = ms["state"] == "ok" or gg["state"] == "ok"
@@ -252,7 +252,14 @@ def dashboard(ms, gg, job, report, last_run, next_backup, api_on):
                            "Set MS_CLIENT_ID (and MS_TENANT) in the stack's environment, then redeploy."))
     b.append(_account_card("Google Contacts", gg, "/signin/google",
                            "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the stack's environment, then redeploy."))
+    if work and work["state"] != "unconfigured":
+        b.append(_account_card("Work account (read only, copied to Google)", work, "/signin/work", ""))
     b.append("</div>")
+    if work_run:
+        st = (pill("Failed", "bad") if work_run["error"] else pill("OK", "ok")) if work_run["finished"] else pill("Running", "info")
+        b.append(f'<p class="muted small">Work account copy: {when(work_run["started"])} {st} · '
+                 f'{work_run["linked"] or 0} linked, {work_run["created"]} new, {work_run["updated"]} updated'
+                 + (f' · {esc(work_run["error"])}' if work_run["error"] else "") + '</p>')
     if last_run:
         state = (pill("Failed", "bad") if last_run["error"] else pill("OK", "ok")) if last_run["finished"] else pill("Running", "info")
         b.append(f'<p class="muted small">Last run: {when(last_run["started"])} ({esc(last_run["trigger"])}) {state}</p>')
@@ -387,24 +394,27 @@ def report_page(r):
     return page("Cleanup report", "/report", "".join(b))
 
 
-def signin_microsoft(state, error=""):
-    b = ["<h1>Sign in to Microsoft 365</h1>"]
+def signin_microsoft(state, error="", base="/signin/microsoft", work=False):
+    b = ["<h1>Sign in to the work account (read only)</h1>" if work else "<h1>Sign in to Microsoft 365</h1>"]
+    if work and not state.get("status"):
+        b.append("<p>Use your work Microsoft 365 account. contact-sync only asks to <b>read</b> its contacts and "
+                 "copies them one way into Google; nothing is ever changed in the work account.</p>")
     if error:
         b.append(f'<div class="banner err">{esc(error)}</div>')
     if state.get("status") == "waiting":
         b.append(f"""<p>1. Open <a href="{esc(state['verification_uri'])}" target="_blank" rel="noopener">
 {esc(state['verification_uri'])}</a> (new tab).</p><p>2. Enter this code:</p><div class="code">{esc(state['user_code'])}</div>
 <p>3. Sign in with your Microsoft 365 account and accept. This page moves on by itself.</p>
-<script>setInterval(async()=>{{try{{const r=await fetch('/api/signin/microsoft');const s=await r.json();
-if(s.status!=='waiting')location.href='/signin/microsoft/done'}}catch(e){{}}}},3000)</script>""")
+<script>setInterval(async()=>{{try{{const r=await fetch('/api{base}');const s=await r.json();
+if(s.status!=='waiting')location.href='{base}/done'}}catch(e){{}}}},3000)</script>""")
     elif state.get("status") == "failed":
         b.append(f'<div class="banner err">{esc(state.get("error"))}</div>')
-        b.append('<form method="post" action="/signin/microsoft"><button>Get a new code</button></form>')
+        b.append(f'<form method="post" action="{base}"><button>Get a new code</button></form>')
     elif state.get("status") == "done":
         b.append('<div class="banner">Signed in.</div><p><a href="/">Back to the dashboard</a></p>')
     else:
         b.append('<p>You\'ll get a short code to type in at Microsoft\'s sign-in page.</p>'
-                 '<form method="post" action="/signin/microsoft"><button>Get a code</button></form>')
+                 f'<form method="post" action="{base}"><button>Get a code</button></form>')
     return page("Microsoft sign-in", "", "".join(b))
 
 
@@ -512,6 +522,7 @@ backups, run a backup), not the website or these settings.</p>
 side until you remove the app there).</p>
 <form method="post" action="/signout/microsoft" class="inline"><button class="ghost">Forget Microsoft sign-in</button></form>
 <form method="post" action="/signout/google" class="inline"><button class="ghost">Forget Google sign-in</button></form>
+<form method="post" action="/signout/microsoft_work" class="inline"><button class="ghost">Forget work account sign-in</button></form>
 {f'<h2>HTTPS certificate</h2><p class="small">This site uses its own private certificate authority. '
  f'<a href="/cert">Install it on another device</a>. CA SHA-256 fingerprint:</p>'
  f'<p class="small break"><code>{esc(cert)}</code></p>' if cert else ''}

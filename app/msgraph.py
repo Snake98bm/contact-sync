@@ -18,14 +18,124 @@ GRAPH = "https://graph.microsoft.com/v1.0"
 LOGIN = f"https://login.microsoftonline.com/{urllib.parse.quote(TENANT)}/oauth2/v2.0"
 
 
+class Account:
+    """One signed-in Microsoft 365 account. MAIN is the two-way one; WORK (optional) is a second account
+    that is only ever read (Contacts.Read) and copied one way into Google (see worksync.py)."""
+
+    def __init__(self, key, client_id, tenant, scopes, label):
+        self.key, self.client_id, self.scopes, self.label = key, client_id, scopes, label
+        self.login = f"https://login.microsoftonline.com/{urllib.parse.quote(tenant or 'organizations')}/oauth2/v2.0"
+        self._refresh_lock = threading.Lock()
+
+    def configured(self):
+        return bool(self.client_id)
+
+    def _save(self, tok):
+        old = store.load_tokens().get(self.key, {})
+        store.save_token(self.key, {
+            "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token") or old.get("refresh_token"),
+            "expires": time.time() + int(tok.get("expires_in", 3600)) - 120,
+            "account": old.get("account"), "signed_in": old.get("signed_in") or time.time()})
+
+    def access_token(self):
+        with self._refresh_lock:
+            t = store.load_tokens().get(self.key)
+            if not t or not t.get("refresh_token"):
+                raise RuntimeError(f"Not signed in to {self.label}")
+            if t.get("expires", 0) > time.time():
+                return t["access_token"]
+            try:
+                tok = net.request("POST", f"{self.login}/token", form={
+                    "grant_type": "refresh_token", "client_id": self.client_id,
+                    "refresh_token": t["refresh_token"], "scope": self.scopes})
+            except net.HttpError as e:
+                if e.json().get("error") in ("invalid_grant", "interaction_required"):
+                    store.save_token(self.key, {**t, "broken": e.json().get("error_description", "")[:300]})
+                    raise RuntimeError(f"{self.label} sign-in expired or was revoked. Sign in again.") from None
+                raise
+            self._save(tok)
+            t = store.load_tokens()[self.key]
+            t.pop("broken", None)
+            store.save_token(self.key, t)
+            return t["access_token"]
+
+    def get(self, url):
+        return net.request("GET", url, headers={"Authorization": f"Bearer {self.access_token()}",
+                                                "Prefer": 'outlook.body-content-type="text"'})
+
+    def get_contact(self, cid):
+        return self.get(f"{GRAPH}/me/contacts/{_cid(cid)}")
+
+    def _paged(self, url):
+        out = []
+        while url:
+            r = self.get(url)
+            out.extend(r.get("value", []))
+            url = r.get("@odata.nextLink")
+        return out
+
+    def _folders(self):
+        """Every contact folder, including nested ones, as (id, path)."""
+        found = []
+
+        def walk(url, prefix):
+            for f in self._paged(url):
+                path = f"{prefix}/{f['displayName']}" if prefix else f["displayName"]
+                found.append((f["id"], path))
+                walk(f"{GRAPH}/me/contactFolders/{f['id']}/childFolders?$top=100", path)
+
+        walk(f"{GRAPH}/me/contactFolders?$top=100", "")
+        return found
+
+    def fetch_all(self):
+        """All contacts: the default Contacts folder plus every other folder. Each raw contact gets
+        a '_folder' key with its folder path. Returns (contacts, folders)."""
+        contacts, seen = [], set()
+
+        def add(items, path):
+            for c in items:
+                if c["id"] not in seen:          # never count a contact twice
+                    seen.add(c["id"])
+                    c["_folder"] = path
+                    contacts.append(c)
+
+        add(self._paged(f"{GRAPH}/me/contacts?$top=250"), "Contacts")
+        folders = self._folders()
+        for fid, path in folders:
+            add(self._paged(f"{GRAPH}/me/contactFolders/{fid}/contacts?$top=250"), path)
+        return contacts, [{"id": i, "path": p} for i, p in folders]
+
+    def status(self):
+        t = store.load_tokens().get(self.key)
+        if not self.configured():
+            return {"state": "unconfigured"}
+        if not t or not t.get("refresh_token"):
+            return {"state": "signed_out"}
+        if t.get("broken"):
+            return {"state": "broken", "account": t.get("account"), "error": t["broken"]}
+        if not t.get("account"):
+            return {"state": "ok", "account": None,
+                    "note": "Account email not known. Click Sign in again (with the same account) to show it."}
+        return {"state": "ok", "account": t.get("account")}
+
+
+MAIN = Account("microsoft", CLIENT_ID, TENANT, SCOPES, "Microsoft")
+# The work account: read only, whatever happens (Contacts.Read; worksync.py never calls a write).
+WORK = Account("microsoft_work", os.environ.get("WORK_MS_CLIENT_ID", "").strip(),
+               os.environ.get("WORK_MS_TENANT", "").strip() or "organizations",
+               "offline_access User.Read Contacts.Read", "the work account")
+
+
 def configured():
-    return bool(CLIENT_ID)
+    return MAIN.configured()
 
 
 class DeviceLogin:
     """One device-code sign-in at a time. start() returns the code to show; a thread polls until done."""
 
-    def __init__(self):
+    def __init__(self, acct=None):
+        self.acct = acct or MAIN
         self.state = {}          # user_code, verification_uri, expires, status, error
         self._lock = threading.Lock()
 
@@ -33,7 +143,8 @@ class DeviceLogin:
         with self._lock:
             if self.state.get("status") == "waiting" and self.state.get("expires", 0) > time.time():
                 return self.state
-            r = net.request("POST", f"{LOGIN}/devicecode", form={"client_id": CLIENT_ID, "scope": SCOPES})
+            r = net.request("POST", f"{self.acct.login}/devicecode",
+                            form={"client_id": self.acct.client_id, "scope": self.acct.scopes})
             self.state = {"user_code": r["user_code"], "verification_uri": r["verification_uri"],
                           "expires": time.time() + int(r.get("expires_in", 900)), "status": "waiting",
                           "error": ""}
@@ -42,12 +153,13 @@ class DeviceLogin:
             return self.state
 
     def _poll(self, device_code, interval):
+        a = self.acct
         while time.time() < self.state["expires"]:
             time.sleep(interval)
             try:
-                tok = net.request("POST", f"{LOGIN}/token", form={
+                tok = net.request("POST", f"{a.login}/token", form={
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    "client_id": CLIENT_ID, "device_code": device_code})
+                    "client_id": a.client_id, "device_code": device_code})
             except net.HttpError as e:
                 err = e.json().get("error", "")
                 if err == "authorization_pending":
@@ -56,62 +168,34 @@ class DeviceLogin:
                     interval += 5
                     continue
                 self.state.update(status="failed", error=e.json().get("error_description", str(e))[:300])
-                log.warning("Microsoft sign-in failed: %s", err or e)
+                log.warning("%s sign-in failed: %s", a.label, err or e)
                 return
             except Exception as e:      # network trouble: keep trying until the code expires
-                log.warning("Microsoft sign-in poll: %s", e)
+                log.warning("%s sign-in poll: %s", a.label, e)
                 continue
-            _save(tok)
+            a._save(tok)
             try:
-                me = get(f"{GRAPH}/me?$select=displayName,mail,userPrincipalName")
-                store.save_token("microsoft", {**store.load_tokens()["microsoft"],
-                                               "account": me.get("mail") or me.get("userPrincipalName")})
+                me = a.get(f"{GRAPH}/me?$select=displayName,mail,userPrincipalName")
+                store.save_token(a.key, {**store.load_tokens()[a.key],
+                                         "account": me.get("mail") or me.get("userPrincipalName")})
             except Exception as e:
                 log.warning("signed in, but reading the account name failed: %s", e)
             self.state.update(status="done")
-            log.info("Microsoft sign-in complete")
+            log.info("%s sign-in complete", a.label)
             return
         self.state.update(status="failed", error="The code expired. Start again.")
 
 
 def _save(tok):
-    old = store.load_tokens().get("microsoft", {})
-    store.save_token("microsoft", {
-        "access_token": tok["access_token"],
-        "refresh_token": tok.get("refresh_token") or old.get("refresh_token"),
-        "expires": time.time() + int(tok.get("expires_in", 3600)) - 120,
-        "account": old.get("account"), "signed_in": old.get("signed_in") or time.time()})
-
-
-_refresh_lock = threading.Lock()
+    MAIN._save(tok)
 
 
 def access_token():
-    with _refresh_lock:
-        t = store.load_tokens().get("microsoft")
-        if not t or not t.get("refresh_token"):
-            raise RuntimeError("Not signed in to Microsoft")
-        if t.get("expires", 0) > time.time():
-            return t["access_token"]
-        try:
-            tok = net.request("POST", f"{LOGIN}/token", form={
-                "grant_type": "refresh_token", "client_id": CLIENT_ID,
-                "refresh_token": t["refresh_token"], "scope": SCOPES})
-        except net.HttpError as e:
-            if e.json().get("error") in ("invalid_grant", "interaction_required"):
-                store.save_token("microsoft", {**t, "broken": e.json().get("error_description", "")[:300]})
-                raise RuntimeError("Microsoft sign-in expired or was revoked. Sign in again.") from None
-            raise
-        _save(tok)
-        t = store.load_tokens()["microsoft"]
-        t.pop("broken", None)
-        store.save_token("microsoft", t)
-        return t["access_token"]
+    return MAIN.access_token()
 
 
 def get(url):
-    return net.request("GET", url, headers={"Authorization": f"Bearer {access_token()}",
-                                            "Prefer": 'outlook.body-content-type="text"'})
+    return MAIN.get(url)
 
 
 def _send(method, url, body=None):
@@ -153,56 +237,17 @@ def put_photo(cid, data, content_type="image/jpeg"):
 
 
 def _paged(url):
-    out = []
-    while url:
-        r = get(url)
-        out.extend(r.get("value", []))
-        url = r.get("@odata.nextLink")
-    return out
+    return MAIN._paged(url)
 
 
 def _folders():
-    """Every contact folder, including nested ones, as (id, path)."""
-    found = []
-
-    def walk(url, prefix):
-        for f in _paged(url):
-            path = f"{prefix}/{f['displayName']}" if prefix else f["displayName"]
-            found.append((f["id"], path))
-            walk(f"{GRAPH}/me/contactFolders/{f['id']}/childFolders?$top=100", path)
-
-    walk(f"{GRAPH}/me/contactFolders?$top=100", "")
-    return found
+    return MAIN._folders()
 
 
 def fetch_all():
-    """All contacts: the default Contacts folder plus every other folder. Each raw contact gets
-    a '_folder' key with its folder path. Returns (contacts, folders)."""
-    contacts, seen = [], set()
-
-    def add(items, path):
-        for c in items:
-            if c["id"] not in seen:          # never count a contact twice
-                seen.add(c["id"])
-                c["_folder"] = path
-                contacts.append(c)
-
-    add(_paged(f"{GRAPH}/me/contacts?$top=250"), "Contacts")
-    folders = _folders()
-    for fid, path in folders:
-        add(_paged(f"{GRAPH}/me/contactFolders/{fid}/contacts?$top=250"), path)
-    return contacts, [{"id": i, "path": p} for i, p in folders]
+    """All contacts of the main account (see Account.fetch_all)."""
+    return MAIN.fetch_all()
 
 
 def status():
-    t = store.load_tokens().get("microsoft")
-    if not configured():
-        return {"state": "unconfigured"}
-    if not t or not t.get("refresh_token"):
-        return {"state": "signed_out"}
-    if t.get("broken"):
-        return {"state": "broken", "account": t.get("account"), "error": t["broken"]}
-    if not t.get("account"):
-        return {"state": "ok", "account": None,
-                "note": "Account email not known. Click Sign in again (with the same account) to show it."}
-    return {"state": "ok", "account": t.get("account")}
+    return MAIN.status()

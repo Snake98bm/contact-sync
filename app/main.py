@@ -23,6 +23,7 @@ import webauthn
 import web
 import cleanup
 import sync
+import worksync
 import writer
 from jobs import Runner
 from version import VERSION
@@ -37,6 +38,17 @@ TLS_ON = os.environ.get("TLS", "1").strip() not in ("0", "false", "no", "off")
 PUBLIC_HTTPS_PORT = int(os.environ.get("PUBLIC_HTTPS_PORT", str(HTTPS_PORT)))
 runner = Runner()
 device = msgraph.DeviceLogin()
+work_device = msgraph.DeviceLogin(msgraph.WORK)
+
+
+def sync_job(trigger, allow_deletes=False):
+    """The work account's one-way copy into Google first, then the two-way sync (which carries the new
+    Google contacts on to Microsoft 365)."""
+    try:
+        worksync.run()
+    except Exception:
+        log.exception("work account copy failed")
+    return sync.run(trigger, allow_deletes)
 def _on_change(removed=(), upserted=()):
     runner.apply_change(removed=removed, upserted=upserted)     # keep the pages current, no re-download
     sync.after_write(removed=removed, upserted=upserted)       # page edits become the new sync base
@@ -76,7 +88,7 @@ def scheduler():
                 last_sync = (store.q("SELECT started FROM sync_runs ORDER BY id DESC LIMIT 1") or [{"started": 0}])[0]
                 if time.time() - (last_sync["started"] or 0) >= int(s.get("sync_minutes", 60)) * 60 \
                         and msgraph.status()["state"] == "ok" and google.status()["state"] == "ok":
-                    threading.Thread(target=sync.run, args=("schedule",), daemon=True).start()
+                    threading.Thread(target=sync_job, args=("schedule",), daemon=True).start()
         except Exception:
             log.exception("scheduler")
         time.sleep(20)
@@ -86,7 +98,8 @@ def status_json():
     last = (store.q("SELECT * FROM runs ORDER BY id DESC LIMIT 1") or [None])[0]
     r = runner.report
     return {"version": VERSION, "write_mode": writer.mode(),
-            "microsoft": msgraph.status(), "google": google.status(), "job": runner.progress,
+            "microsoft": msgraph.status(), "google": google.status(), "work": msgraph.WORK.status(),
+            "job": runner.progress,
             "last_run": last, "report_counts": r["counts"] if r else None,
             "report_created": r.get("created") if r else None, "next_backup": next_backup_text()}
 
@@ -274,7 +287,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             last = (store.q("SELECT * FROM runs ORDER BY id DESC LIMIT 1") or [None])[0]
             return self._send(200, web.dashboard(msgraph.status(), google.status(), runner.progress,
-                                                 runner.report, last, next_backup_text(), bool(auth.API_KEY)))
+                                                 runner.report, last, next_backup_text(), bool(auth.API_KEY),
+                                                 work=msgraph.WORK.status(),
+                                                 work_run=(worksync.recent_runs(1) or [None])[0]))
         if path == "/report":
             return self._send(200, web.report_page(runner.report))
         if path == "/contacts":
@@ -359,6 +374,15 @@ class Handler(BaseHTTPRequestHandler):
                 device.state = {}
                 return self._redirect("/")
             return self._send(200, web.signin_microsoft(device.state))
+        if path == "/signin/work":
+            if not msgraph.WORK.configured():
+                return self._redirect("/")
+            return self._send(200, web.signin_microsoft(work_device.state, base="/signin/work", work=True))
+        if path == "/signin/work/done":
+            if work_device.state.get("status") == "done":
+                work_device.state = {}
+                return self._redirect("/")
+            return self._send(200, web.signin_microsoft(work_device.state, base="/signin/work", work=True))
         if path == "/signin/google":
             if not google.configured():
                 return self._redirect("/")
@@ -371,6 +395,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"code": auth.setup_code(), "passkeys": len(auth.credentials())})
         if path == "/api/signin/microsoft":
             return self._json({"status": device.state.get("status", "")})
+        if path == "/api/signin/work":
+            return self._json({"status": work_device.state.get("status", "")})
         if path == "/api/report":
             return self._json(runner.report or {"error": "no report yet"}, 200 if runner.report else 404)
         if path == "/api/backups":
@@ -486,10 +512,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if path == "/sync/start":
                     n = sync.start()
-                    threading.Thread(target=sync.run, args=("first",), daemon=True).start()
+                    threading.Thread(target=sync_job, args=("first",), daemon=True).start()
                     return back("msg", f"Sync started: {n} contacts linked. The first run is going now.")
                 if path in ("/sync/run", "/sync/allow-deletes"):
-                    threading.Thread(target=sync.run, args=("manual", path.endswith("deletes")), daemon=True).start()
+                    threading.Thread(target=sync_job, args=("manual", path.endswith("deletes")), daemon=True).start()
                     return back("msg", "Sync run started.")
                 if path in ("/sync/pause", "/sync/resume"):
                     sync.pause(path.endswith("resume"))
@@ -527,6 +553,10 @@ class Handler(BaseHTTPRequestHandler):
                     plan = cleanup.build_plan()
                     return self._json({"plan_id": plan["plan_id"], "counts": plan["counts"]})
                 if path == "/api/sync/run":         # inside test_only(): only test contacts are written
+                    try:
+                        worksync.run(test=True)
+                    except Exception:
+                        log.exception("work account copy failed")
                     rid = sync.run("api")
                     run = (store.q("SELECT * FROM sync_runs WHERE id=?", (rid,)) or [None])[0] if rid else None
                     return self._json({"run": run} if run else {"error": "a sync run is already going"},
@@ -667,13 +697,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send(502, web.signin_microsoft({}, f"Couldn't get a code from Microsoft: {e}"))
             return self._redirect("/signin/microsoft")
+        if path == "/signin/work":
+            try:
+                work_device.start()
+            except Exception as e:
+                return self._send(502, web.signin_microsoft({}, f"Couldn't get a code from Microsoft: {e}",
+                                                            base="/signin/work", work=True))
+            return self._redirect("/signin/work")
         if path == "/signin/google":
             err = google.finish_login(f("pasted"))
             if err:
                 _google_url["url"] = google.start_login()
                 return self._send(400, web.signin_google(_google_url["url"], err))
             return self._redirect("/")
-        m = re.fullmatch(r"/signout/(microsoft|google)", path)
+        m = re.fullmatch(r"/signout/(microsoft|google|microsoft_work)", path)
         if m:
             store.save_token(m.group(1), None)
             log.info("%s sign-in forgotten from %s", m.group(1), self._ip())
@@ -685,6 +722,7 @@ def main():
     store.init()
     writer.init()
     sync.init()
+    worksync.init()
     cleanup.init()
     addr.init()                      # the address-lookup cache (missing until 0.12.2: every lookup failed)
     writer.prune()
@@ -696,6 +734,8 @@ def main():
              f", HTTPS :{HTTPS_PORT}" if TLS_ON else "",
              "configured" if msgraph.configured() else "NOT CONFIGURED",
              "configured" if google.configured() else "NOT CONFIGURED", "on" if auth.API_KEY else "off")
+    if msgraph.WORK.configured():
+        log.info("work account (read only, copied to Google): configured")
     if TLS_ON:
         tls.ensure()
         log.info("site: https://%s  CA SHA-256 %s", tls.canonical_host(), tls.fingerprint())
