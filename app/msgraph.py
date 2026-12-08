@@ -12,7 +12,8 @@ log = logging.getLogger("microsoft")
 
 CLIENT_ID = os.environ.get("MS_CLIENT_ID", "").strip()
 TENANT = os.environ.get("MS_TENANT", "").strip() or "organizations"
-SCOPES = "offline_access User.Read Contacts.ReadWrite"
+# one-way: read permission only, so the account never even allows a write
+SCOPES = "offline_access User.Read " + ("Contacts.Read" if net.ONE_WAY else "Contacts.ReadWrite")
 GRAPH = "https://graph.microsoft.com/v1.0"
 LOGIN = f"https://login.microsoftonline.com/{urllib.parse.quote(TENANT)}/oauth2/v2.0"
 

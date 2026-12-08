@@ -53,6 +53,20 @@ A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchang
 4. **API permissions** > Microsoft Graph > Delegated: `Contacts.ReadWrite`, `offline_access`
    (`User.Read` is already there). Then **Grant admin consent**.
 
+### One-way sync from a work account (`ONE_WAY`)
+
+Set `ONE_WAY=microsoft-to-google` to only ever **read** the Microsoft 365 account (for example a work
+mailbox) and keep its contacts in Google:
+
+- Sign-in asks only for `Contacts.Read`; on top of that every write to Microsoft Graph is refused
+  before it leaves the container.
+- Starting the sync copies every Microsoft 365 contact to Google (or links it to the same person there).
+- Changes and deletes in Microsoft 365 go to Google. An edit made in Google stays there until that field
+  changes in Microsoft 365; a contact deleted in Google is only unlinked; contacts new in Google are left alone.
+- For an account in another organization, the app registration must be **Multitenant** and
+  `MS_TENANT=organizations`; that organization may have to approve the app.
+- Run it as its own container (own data folder) next to a two-way one if you need both.
+
 ### 2. Google (Cloud project + OAuth client)
 
 1. [console.cloud.google.com](https://console.cloud.google.com): new project, enable **People API**.
@@ -106,7 +120,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.14.4 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
+docker run --rm --entrypoint sh local/contact-sync:0.15.0 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.
