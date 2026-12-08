@@ -16,6 +16,7 @@ Every write goes through writer.py (write mode, copies, recycle bin) and only ev
 """
 import json
 import logging
+import threading
 import time
 
 import clean
@@ -29,6 +30,7 @@ import writer
 
 log = logging.getLogger("worksync")
 WORK = msgraph.WORK
+_lock = threading.Lock()      # one run at a time: a second run in parallel copies every new contact again
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_links(
@@ -88,10 +90,25 @@ def _save(work_id, g_id, name, rec_w, raw_w, created=None):
              1 if created else 0, time.time()))
 
 
+def running():
+    return _lock.locked()
+
+
 def run(test=None):
-    """One pass. Returns the run row id, or None when the work account isn't signed in."""
+    """One pass. Returns the run row id, or None when the work account isn't signed in or a run is
+    already going (0.16.0 started one every 20 s in parallel, and each copied the new contacts again)."""
     if not enabled():
         return None
+    if not _lock.acquire(blocking=False):
+        log.info("work account copy skipped: one is already running")
+        return None
+    try:
+        return _run(test)
+    finally:
+        _lock.release()
+
+
+def _run(test):
     test = writer.tests_only() if test is None else test
     rid = store.x("INSERT INTO work_runs(started) VALUES(?)", (time.time(),))
     c = dict.fromkeys(("created", "updated", "linked_new", "unlinked", "deleted", "skipped"), 0)

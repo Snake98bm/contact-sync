@@ -112,6 +112,29 @@ def test_signed_out_does_nothing():
     W.status = lambda: {"state": "ok"}
 
 
+def test_one_run_at_a_time():
+    """0.16.0 bug: the scheduler started a new work copy every 20 s while the first was still reading, and
+    each parallel run created every new work contact again (2,300 duplicates in Google). A second run
+    that starts while one is going must do nothing."""
+    f.set(write_mode="on")
+    w_put("W-par", givenName="Para", surname="Llel", displayName="Para Llel", mobilePhone="(555) 555-0190")
+    orig = W.fetch_all
+    nested = []
+
+    def fetch_and_start_another():
+        nested.append(worksync.run())        # like the scheduler's next tick: must be refused
+        return orig()
+    W.fetch_all = fetch_and_start_another
+    try:
+        assert worksync.running() is False
+        r = wrun()
+    finally:
+        W.fetch_all = orig
+    assert nested == [None] and r["created"] >= 1, (nested, dict(r))
+    assert len(g_by("Para")) == 1, "a parallel run would have made a second copy"
+    assert worksync.running() is False and wrun()["created"] == 0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

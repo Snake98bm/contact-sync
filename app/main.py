@@ -41,14 +41,30 @@ device = msgraph.DeviceLogin()
 work_device = msgraph.DeviceLogin(msgraph.WORK)
 
 
+_job = threading.Lock()
+
+
+def job_running():
+    """A sync job is in progress (work copy or two-way sync). The scheduler must not start another: the
+    work copy runs first and writes no sync_runs row, so "last run long ago" stays true while it runs."""
+    return _job.locked() or worksync.running() or sync.state["running"]
+
+
 def sync_job(trigger, allow_deletes=False):
     """The work account's one-way copy into Google first, then the two-way sync (which carries the new
-    Google contacts on to Microsoft 365)."""
+    Google contacts on to Microsoft 365). One job at a time."""
+    if not _job.acquire(blocking=False):
+        log.info("sync job (%s) skipped: one is already running", trigger)
+        return None
     try:
-        worksync.run()
-    except Exception:
-        log.exception("work account copy failed")
-    return sync.run(trigger, allow_deletes)
+        try:
+            worksync.run()
+        except Exception:
+            log.exception("work account copy failed")
+        return sync.run(trigger, allow_deletes)
+    finally:
+        _job.release()
+
 def _on_change(removed=(), upserted=()):
     runner.apply_change(removed=removed, upserted=upserted)     # keep the pages current, no re-download
     sync.after_write(removed=removed, upserted=upserted)       # page edits become the new sync base
@@ -84,7 +100,8 @@ def scheduler():
                 last = key
                 if msgraph.status()["state"] == "ok" or google.status()["state"] == "ok":
                     runner.start("nightly")
-            if s.get("sync_enabled") and not runner.progress["running"] and not writer.busy.get("cleanup"):
+            if s.get("sync_enabled") and not runner.progress["running"] and not writer.busy.get("cleanup") \
+                    and not job_running():
                 last_sync = (store.q("SELECT started FROM sync_runs ORDER BY id DESC LIMIT 1") or [{"started": 0}])[0]
                 if time.time() - (last_sync["started"] or 0) >= int(s.get("sync_minutes", 60)) * 60 \
                         and msgraph.status()["state"] == "ok" and google.status()["state"] == "ok":
