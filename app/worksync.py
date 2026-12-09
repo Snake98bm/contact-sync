@@ -60,6 +60,21 @@ def recent_runs(n=10):
     return store.q("SELECT * FROM work_runs ORDER BY id DESC LIMIT ?", (n,))
 
 
+def copied_ids():
+    """The contacts this copy made: {(side, id)}. The Google copies it created, and their Microsoft 365
+    copies made by the two-way sync. They mirror the work account, which is read only, so the cleanup
+    leaves them alone (Brad, Dec 8 2026). A person you already had, that a work contact was linked to,
+    is yours and is not in this set."""
+    if not store.q("SELECT 1 FROM sqlite_master WHERE name='work_links'"):
+        return set()
+    g_ids = {r["g_id"] for r in store.q("SELECT g_id FROM work_links WHERE created=1")}
+    out = {("google", g) for g in g_ids}
+    if store.q("SELECT 1 FROM sqlite_master WHERE name='links'"):
+        out |= {("microsoft", r["ms_id"]) for r in store.q("SELECT ms_id, g_id FROM links")
+                if r["g_id"] in g_ids and r["ms_id"]}
+    return out
+
+
 def _gone(cid, folder_ids):
     """True if the work contact really is gone (not found, or moved to Deleted Items)."""
     try:
