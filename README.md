@@ -82,8 +82,14 @@ two-way sync then carries them on to your main Microsoft 365 account.
 What it does: new work contacts are created in Google, or linked to the same person you already have
 (work emails/phones/addresses are added and empty fields filled; your own data is not overwritten).
 Changes in the work account go to Google; edits in Google stay there. A work contact that is deleted
-removes the Google copy only if this app made it. A Google copy you delete is never copied again.
-In write mode "test" only "Contact-Sync Test…" contacts are copied.
+removes the Google copy only if this app made it (more deletes than the Sync page's limit in one run are held
+back until you click "Run now, allow deletes"). A Google copy you delete is never copied again. A contact
+moved to another folder in the work account keeps its Google copy. The work copy runs only while the sync is
+on, one run at a time, never during a cleanup. In write mode "test" only "Contact-Sync Test…" contacts are
+copied.
+
+If duplicates were ever made (0.16.0 could run several copies at once), `tools/remove-work-copy-duplicates.py`
+removes the unlinked copies the work copy created: see the file for how to run it (dry run by default).
 
 ### 2. Google (Cloud project + OAuth client)
 

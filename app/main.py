@@ -50,15 +50,15 @@ def job_running():
     return _job.locked() or worksync.running() or sync.state["running"]
 
 
-def sync_job(trigger, allow_deletes=False):
+def sync_job(trigger, allow_deletes=False, test=None):
     """The work account's one-way copy into Google first, then the two-way sync (which carries the new
-    Google contacts on to Microsoft 365). One job at a time."""
+    Google contacts on to Microsoft 365). One job at a time: None when one is already running."""
     if not _job.acquire(blocking=False):
         log.info("sync job (%s) skipped: one is already running", trigger)
         return None
     try:
         try:
-            worksync.run()
+            worksync.run(test=test, allow_deletes=allow_deletes)
         except Exception:
             log.exception("work account copy failed")
         return sync.run(trigger, allow_deletes)
@@ -396,6 +396,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect("/")
             return self._send(200, web.signin_microsoft(work_device.state, base="/signin/work", work=True))
         if path == "/signin/work/done":
+            if not msgraph.WORK.configured():
+                return self._redirect("/")
             if work_device.state.get("status") == "done":
                 work_device.state = {}
                 return self._redirect("/")
@@ -570,11 +572,7 @@ class Handler(BaseHTTPRequestHandler):
                     plan = cleanup.build_plan()
                     return self._json({"plan_id": plan["plan_id"], "counts": plan["counts"]})
                 if path == "/api/sync/run":         # inside test_only(): only test contacts are written
-                    try:
-                        worksync.run(test=True)
-                    except Exception:
-                        log.exception("work account copy failed")
-                    rid = sync.run("api")
+                    rid = sync_job("api", test=True)
                     run = (store.q("SELECT * FROM sync_runs WHERE id=?", (rid,)) or [None])[0] if rid else None
                     return self._json({"run": run} if run else {"error": "a sync run is already going"},
                                       200 if run else 409)
@@ -715,6 +713,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(502, web.signin_microsoft({}, f"Couldn't get a code from Microsoft: {e}"))
             return self._redirect("/signin/microsoft")
         if path == "/signin/work":
+            if not msgraph.WORK.configured():
+                return self._redirect("/")
             try:
                 work_device.start()
             except Exception as e:

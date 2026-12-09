@@ -588,10 +588,27 @@ def _new_contacts(data, names, test, c, lines, folder_ids=frozenset()):
 
 # ---------- keeping links right after changes made from the pages ----------
 
+_outside = threading.local()      # see outside_change()
+
+
+class outside_change:
+    """Writes made inside this block count as changes made in that account, not as the sync's own: the
+    two-way sync then carries them on as usual. The work-account copy writes to Google this way, so a
+    work contact it creates there is copied to Microsoft 365 by the next two-way run (0.16.0 marked it
+    seen, and it never got there)."""
+    def __enter__(self):
+        _outside.on = getattr(_outside, "on", 0) + 1
+
+    def __exit__(self, *a):
+        _outside.on -= 1
+
+
 def after_write(removed=(), upserted=()):
     """Called after every write (pages, restores, sync itself). An edited contact's base becomes
     what was just written, so the next run doesn't copy it again; deleted contacts lose their
     link; a contact restored to both sides at once is linked."""
+    if getattr(_outside, "on", 0):
+        return                      # an outside change (work-account copy): the next run syncs it
     if not store.q("SELECT 1 FROM sqlite_master WHERE name='links'"):
         return
     for side, cid in removed:                        # a deleted copy ends its link (no half links)

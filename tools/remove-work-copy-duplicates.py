@@ -6,11 +6,11 @@ Nothing else is touched; the work account and Microsoft 365 are never written.
 
 Dry run (counts only):  docker exec -i -u app contact-sync python - < tools/remove-work-copy-duplicates.py
 Delete:                 docker exec -i -u app contact-sync python - --go < tools/remove-work-copy-duplicates.py
-Deleted contacts stay in Google's trash for 30 days; each delete is also recorded in the history (versions).
+Each delete goes to the app's recycle bin and history (and Google's trash for 30 days).
 """
-import json, sqlite3, sys, time
+import sqlite3, sys, time
 sys.path.insert(0, "/app")
-import google, net, store, writer
+import google, store, writer
 
 GO = "--go" in sys.argv
 db = sqlite3.connect("file:/data/contact-sync.db?mode=ro", uri=True)
@@ -28,13 +28,8 @@ if writer.mode() != "on":
 done = failed = 0
 for i, p in enumerate(orphans, 1):
     rn = p["resourceName"]
-    name = (p.get("names") or [{}])[0].get("displayName") or "(no name)"
-    try:
-        with net.writes_allowed():
-            google.delete_person(rn)
-        store.x("INSERT INTO versions(ts, side, cid, name, action, before, note) VALUES(?,?,?,?,?,?,?)",
-                (time.time(), "google", rn, name, "delete", json.dumps(p),
-                 "duplicate removed: extra copy made by parallel work-account runs (0.16.0)"))
+    try:    # the app's own delete: recycle bin + history row, and the Contacts page is told
+        writer.delete([{"side": "google", "id": rn}], note="duplicate removed: extra copy made by parallel work-account runs (0.16.0)")
         done += 1
     except Exception as e:
         failed += 1
