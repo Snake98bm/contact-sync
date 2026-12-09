@@ -30,6 +30,7 @@ import msgraph
 import par
 import store
 import sync
+import worksync
 import writer
 
 log = logging.getLogger("cleanup")
@@ -222,6 +223,8 @@ def build_plan(progress=None):
     data, _, names = sync._fetch()
     region = store.load_settings().get("default_region", "US")
     contacts = [sync.common(s, raw, names) for s in sync.SIDES for raw in data[s].values()]
+    ro = worksync.copied_ids()              # copies of the read-only work account: left alone
+    contacts = [c for c in contacts if (c["side"], c["id"]) not in ro]
     rep = clean.analyse(contacts, region, sync.link_pairs())
     linked = {("microsoft", lk["ms_id"]) for lk in sync.links()} | {("google", lk["g_id"]) for lk in sync.links()}
     items = []
@@ -373,7 +376,7 @@ def build_plan(progress=None):
     items = [i for i in items if not i.get("noop")]
     for n, i in enumerate(sorted(items, key=lambda i: (ORDER.index(i["kind"]), (i["title"] or "").lower())), 1):
         i["id"] = n
-    plan = {"created": time.time(), "items": sorted(items, key=lambda i: i["id"]),
+    plan = {"created": time.time(), "items": sorted(items, key=lambda i: i["id"]), "readonly": len(ro),
             "counts": {k: sum(1 for i in items if i["kind"] == k) for k in ORDER}}
     pid = store.x("INSERT INTO cleanup_plans(created, plan) VALUES(?,?)", (plan["created"], json.dumps(plan)))
     plan["plan_id"] = pid
@@ -495,10 +498,16 @@ def _backup_affected(items):
     _say(f"Saved {len(got)} contacts to backup {name}; now making the changes")
 
 
+def read_only(item, ro):
+    """An item that would change a copy of the read-only work account (ro = worksync.copied_ids())."""
+    return any((m["side"], m["id"]) in ro for m in item.get("members") or [])
+
+
 def _apply(plan_id, selected, backup_runner):
     selected = _choices(selected)
     region = store.load_settings().get("default_region", "US")
     ok = failed = skipped = 0
+    ro = worksync.copied_ids()                       # read-only work copies: never changed, even from an old plan
     writer.busy["cleanup"] = True                    # sync runs skip while this is set
     try:
         if writer.mode() != "on":
@@ -523,6 +532,8 @@ def _apply(plan_id, selected, backup_runner):
             state.setdefault("now", {})[i["id"]] = f"{WHAT.get(i['kind'], i['kind'])} {i['title']}"
             outcome = "skipped"
             try:
+                if read_only(i, ro):
+                    raise writer.Refused("copied from the work account, which is read only")
                 result = {"tidy": _do_tidy, "address": _do_address, "combine": _do_combine, "shared": _do_shared, "copy": _do_copy,
                           "label": _do_label, "category": _do_category}[i["kind"]](i, region, names)
                 if result:

@@ -14,6 +14,7 @@ import msgraph  # noqa: E402
 import net  # noqa: E402
 import store  # noqa: E402
 import sync  # noqa: E402
+import worksync  # noqa: E402
 import writer  # noqa: E402
 
 store.init()
@@ -458,6 +459,35 @@ def test_combine_says_what_outlook_could_not_keep():
     assert "combined 2 copies" in msg and "Outlook keeps 3 emails; 1 left out" in msg, msg
     assert len(MS["AAM-many"]["emailAddresses"]) == 3 and len(G["people/c-many"]["emailAddresses"]) == 4
     assert cleanup._noted("done", []) == "done" and cleanup._noted("", ["x"]) == ""
+
+
+def test_work_copies_are_left_alone():
+    """Contacts the work-account copy made in Google (and their Microsoft 365 copies) mirror an account that is
+    read only: the plan has no row for them, and an old plan's row for one is skipped (Brad, Dec 8 2026)."""
+    mode("on")
+    worksync.init()
+    ms("AAM-wk", "Wendy", "Work", "Wendy@Work.example", "(559) 555-0800")
+    gg("people/c-wk", "Wendy", "Work", "wendy@work.example", ["559-555-0800", "(559) 555-0800"], shown="Work, Wendy")
+    plan = cleanup.build_plan()
+    rows = [i for i in plan["items"] if i["title"] == "Wendy Work"]
+    assert rows and not plan.get("readonly"), "Wendy should have tidy rows before she is a work copy"
+    store.x("INSERT INTO work_links(work_id, g_id, name, base, upd, created, synced) VALUES(?,?,?,?,?,?,?)",
+            ("W-wendy", "people/c-wk", "Wendy Work", "{}", "", 1, 0))
+    store.x("INSERT INTO links(ms_id, g_id, name, base_ms, base_g) VALUES(?,?,?,?,?)",
+            ("AAM-wk", "people/c-wk", "Wendy Work", "{}", "{}"))
+    assert worksync.copied_ids() == {("google", "people/c-wk"), ("microsoft", "AAM-wk")}
+    plan = cleanup.build_plan()
+    assert not [i for i in plan["items"] if any(m["id"] in ("AAM-wk", "people/c-wk") for m in i["members"])]
+    assert plan["readonly"] == 2
+    # a row from the earlier plan (made before she was a work copy) is refused when applied
+    assert cleanup.read_only(rows[0], worksync.copied_ids())
+    assert not cleanup.read_only({"members": [{"side": "google", "id": "people/c-greg"}]}, worksync.copied_ids())
+    # a person you already had, that a work contact was only linked to (created=0), is yours: still cleaned
+    store.x("UPDATE work_links SET created=0 WHERE work_id='W-wendy'")
+    assert worksync.copied_ids() == set()
+    assert [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
+    store.x("DELETE FROM work_links WHERE work_id='W-wendy'")
+    store.x("DELETE FROM links WHERE ms_id='AAM-wk'")
 
 
 if __name__ == "__main__":

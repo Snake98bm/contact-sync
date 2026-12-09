@@ -1338,7 +1338,10 @@ def cleanup_page(plan, st, write_mode, msg="", error="", people=None):
         return page("Cleanup", "/cleanup", "".join(b))
     b.append(f"<p class='sub'>Plan made {when(plan['created'])} from both accounts. A backup is taken before "
              f"anything changes, and every change is kept in the contact's history (or the recycle bin), so it can "
-             f"be undone.</p><p>{build}</p>")
+             f"be undone.</p>"
+             + (f"<p class='muted small'>{plan['readonly']} contacts copied from the work account are left out: the "
+                "work account is read only, and its copies are not changed here.</p>" if plan.get("readonly") else "")
+             + f"<p>{build}</p>")
     b.append(f'<form method="post" action="/cleanup/apply" id="cf"><input type="hidden" name="plan_id" '
              f'value="{plan["plan_id"]}">')
     for kind in ("tidy", "address", "combine", "shared", "copy", "label", "category"):

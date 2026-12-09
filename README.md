@@ -88,6 +88,10 @@ moved to another folder in the work account keeps its Google copy. The work copy
 on, one run at a time, never during a cleanup. In write mode "test" only "Contact-Sync Test…" contacts are
 copied.
 
+The Google contacts this copy creates (and their Microsoft 365 copies) mirror the read-only work account, so the
+Cleanup page leaves them out and never changes them; a person you already had, that a work contact was linked to,
+is yours and is cleaned as usual.
+
 If duplicates were ever made (0.16.0 could run several copies at once), `tools/remove-work-copy-duplicates.py`
 removes the unlinked copies the work copy created: see the file for how to run it (dry run by default).
 
@@ -144,7 +148,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.16.1 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
+docker run --rm --entrypoint sh local/contact-sync:0.16.2 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.
