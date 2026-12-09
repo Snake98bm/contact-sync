@@ -16,6 +16,7 @@ Every write goes through writer.py (write mode, copies, recycle bin) and only ev
 """
 import json
 import logging
+import threading
 import time
 
 import clean
@@ -29,6 +30,7 @@ import writer
 
 log = logging.getLogger("worksync")
 WORK = msgraph.WORK
+_lock = threading.Lock()      # one run at a time: a second run in parallel copies every new contact again
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_links(
@@ -69,12 +71,19 @@ def _gone(cid, folder_ids):
         raise
 
 
+def _union(field, mine, theirs, region):
+    """Google's own entries first, then the work entries it doesn't have: nothing of yours is dropped."""
+    had = {sync._item_key(field, x, region) for x in mine}
+    return list(mine) + [x for x in theirs if sync._item_key(field, x, region) not in had]
+
+
 def _first_link(rec_w, rec_g, region):
-    """Joining a work contact to a person already in Google: add its list entries, fill empty fields."""
+    """Joining a work contact to a person already in Google: add its list entries, fill empty fields.
+    Your own entries stay and stay first (0.16.0 could drop your address of the same kind)."""
     out = dict(rec_g)
     for f in model.EDIT_FIELDS:
         if f in sync.LIST_FIELDS:
-            out[f] = sync._copied(f, rec_w.get(f) or [], [], rec_g.get(f) or [], region)
+            out[f] = _union(f, rec_g.get(f) or [], rec_w.get(f) or [], region)
         elif not rec_g.get(f) and rec_w.get(f):
             out[f] = rec_w[f]
     return out
@@ -88,10 +97,40 @@ def _save(work_id, g_id, name, rec_w, raw_w, created=None):
              1 if created else 0, time.time()))
 
 
-def run(test=None):
-    """One pass. Returns the run row id, or None when the work account isn't signed in."""
+def running():
+    return _lock.locked()
+
+
+def run(test=None, allow_deletes=False):
+    """One pass. Returns the run row id, or None when there is nothing to do: the work account isn't
+    signed in, the sync is paused, the cleanup is running, or a run is already going (0.16.0 started one
+    every 20 s in parallel, and each copied the new contacts again)."""
     if not enabled():
         return None
+    if not sync.enabled():
+        log.info("work account copy skipped: the sync is paused")
+        return None
+    if writer.busy.get("cleanup"):
+        log.info("work account copy skipped: the cleanup is running")
+        return None
+    if not _lock.acquire(blocking=False):
+        log.info("work account copy skipped: one is already running")
+        return None
+    writer.busy["sync"] = True          # the cleanup waits for this, as for the two-way sync
+    try:
+        with sync.outside_change():     # our Google writes are changes the two-way sync must carry on
+            return _run(test, allow_deletes)
+    finally:
+        writer.busy["sync"] = False
+        _lock.release()
+
+
+def _same_person(c, cands, region):
+    keys = clean.keys(c, region)
+    return next((o for o in cands if keys & clean.keys(o, region) and clean.names_match(c, o)), None)
+
+
+def _run(test, allow_deletes):
     test = writer.tests_only() if test is None else test
     rid = store.x("INSERT INTO work_runs(started) VALUES(?)", (time.time(),))
     c = dict.fromkeys(("created", "updated", "linked_new", "unlinked", "deleted", "skipped"), 0)
@@ -111,7 +150,19 @@ def run(test=None):
             raise RuntimeError(f"The work account returned only {len(work)} contacts for {len(all_links)} linked: "
                                "stopped, nothing changed.")
         max_del = int(store.load_settings().get("sync_max_deletes", 10))
-        deletes = 0
+        linked_w = {lk["work_id"] for lk in all_links}
+        dropped = {r["work_id"] for r in store.q("SELECT work_id FROM work_dropped")}
+        # work contacts not linked yet, as they look: a linked one that vanished may be here under a new id
+        # (Outlook gives a contact a new id when it is moved to another folder)
+        unlinked = {wid: sync.common("microsoft", w) for wid, w in work.items() if wid not in linked_w and wid not in dropped}
+
+        # the deletes this run would do: more than the limit means something is off (a folder removed, another
+        # sign-in): then none is done until you allow them, as in the two-way sync
+        gone = {lk["work_id"] for lk in all_links if lk["created"] and lk["work_id"] not in work}
+        hold_deletes = len(gone) > max_del and not allow_deletes
+        if hold_deletes:
+            lines.append(f"Held back {len(gone)} deletes in Google (more than {max_del} in one run): nothing was "
+                         "deleted. Sync page → “Run now, allow deletes” if they are right.")
 
         # 1) linked contacts
         for lk in all_links:
@@ -127,24 +178,33 @@ def run(test=None):
                     c["unlinked"] += 1
                     lines.append(f"Unlinked “{name}”: deleted in Google, not copied again")
                     continue
-                if w is None:                                  # gone from the work account
-                    if test and not sync.is_test(name):
+                if w is None:                                  # gone from the work account, or moved?
+                    old = json.loads(lk["base"] or "{}")
+                    moved = _same_person(dict(old, name=model.display_name(old) or name), [dict(v, id=k) for k, v in unlinked.items()], region) if old else None
+                    if moved:                                  # same person under a new id: keep the link
+                        w = work[moved["id"]]
+                        store.x("DELETE FROM work_links WHERE work_id=?", (lk["work_id"],))
+                        _save(moved["id"], lk["g_id"], name, old, w, created=lk["created"])
+                        unlinked.pop(moved["id"])
+                        lk = dict(lk, work_id=moved["id"])
+                        lines.append(f"“{name}” moved to another folder in the work account: link kept")
+                    elif test and not sync.is_test(name):
                         c["skipped"] += 1
                         continue
-                    if lk["created"]:
-                        if deletes >= max_del:
+                    elif lk["created"]:
+                        if hold_deletes:
                             c["skipped"] += 1
-                            lines.append(f"Held back deleting “{name}”: more than {max_del} deletes in one run")
                             continue
                         writer.delete([{"side": "google", "id": lk["g_id"]}], note="work account: deleted there")
-                        deletes += 1
                         c["deleted"] += 1
                         lines.append(f"Deleted “{name}” from Google (deleted in the work account)")
+                        store.x("DELETE FROM work_links WHERE work_id=?", (lk["work_id"],))
+                        continue
                     else:
                         c["unlinked"] += 1
                         lines.append(f"Unlinked “{name}”: gone from the work account, kept in Google (you had it before)")
-                    store.x("DELETE FROM work_links WHERE work_id=?", (lk["work_id"],))
-                    continue
+                        store.x("DELETE FROM work_links WHERE work_id=?", (lk["work_id"],))
+                        continue
                 rec_w, rec_g = sync.rec_of("microsoft", w), sync.rec_of("google", g)
                 base = json.loads(lk["base"] or "{}")
                 changed = [f for f in model.EDIT_FIELDS if rec_w.get(f) != base.get(f)]
@@ -171,23 +231,25 @@ def run(test=None):
                 lines.append(f"Failed “{name}”: {e}"[:300])
 
         # 2) new work contacts
-        linked_w = {lk["work_id"] for lk in links()}
         linked_g = {lk["g_id"] for lk in links()}
-        dropped = {r["work_id"] for r in store.q("SELECT work_id FROM work_dropped")}
         gcommon = [sync.common("google", p, names) for p in people]
-        for wid, w in work.items():
-            if wid in linked_w or wid in dropped:
-                continue
-            new_c = sync.common("microsoft", w)
+        for wid, new_c in unlinked.items():
+            w = work[wid]
             name = new_c["name"] or "(no name)"
             if test and not sync.is_test(name):
                 c["skipped"] += 1
                 continue
             try:
                 rec_w = model.editable(new_c)
-                keys = clean.keys(new_c, region)
-                match = next((o for o in gcommon if o["id"] not in linked_g and keys & clean.keys(o, region)
-                              and clean.names_match(new_c, o)), None)
+                match = _same_person(new_c, gcommon, region)
+                while match and match["id"] not in linked_g and match["id"] in gdata \
+                        and sync.really_gone("google", match["id"], frozenset()) is None:
+                    gcommon = [o for o in gcommon if o["id"] != match["id"]]      # trashed: never link to it
+                    match = _same_person(new_c, gcommon, region)
+                if match and match["id"] in linked_g:          # the same person twice in the work account
+                    c["skipped"] += 1
+                    lines.append(f"Skipped “{name}”: already in Google from another work contact of the same person")
+                    continue
                 if match:
                     rec_g = sync.rec_of("google", gdata[match["id"]])
                     merged = _first_link(rec_w, rec_g, region)
@@ -203,6 +265,7 @@ def run(test=None):
                                                note="work account: new contact")
                     _save(wid, ids["google"], name, rec_w, w, created=True)
                     linked_g.add(ids["google"])
+                    gcommon.append(dict(new_c, id=ids["google"]))   # a second work copy of this person links here
                     c["created"] += 1
                     lines.append(f"Copied “{name}” from the work account to Google"
                                  + (f" ({'; '.join(warns)})" if warns else ""))

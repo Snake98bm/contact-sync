@@ -41,14 +41,30 @@ device = msgraph.DeviceLogin()
 work_device = msgraph.DeviceLogin(msgraph.WORK)
 
 
-def sync_job(trigger, allow_deletes=False):
+_job = threading.Lock()
+
+
+def job_running():
+    """A sync job is in progress (work copy or two-way sync). The scheduler must not start another: the
+    work copy runs first and writes no sync_runs row, so "last run long ago" stays true while it runs."""
+    return _job.locked() or worksync.running() or sync.state["running"]
+
+
+def sync_job(trigger, allow_deletes=False, test=None):
     """The work account's one-way copy into Google first, then the two-way sync (which carries the new
-    Google contacts on to Microsoft 365)."""
+    Google contacts on to Microsoft 365). One job at a time: None when one is already running."""
+    if not _job.acquire(blocking=False):
+        log.info("sync job (%s) skipped: one is already running", trigger)
+        return None
     try:
-        worksync.run()
-    except Exception:
-        log.exception("work account copy failed")
-    return sync.run(trigger, allow_deletes)
+        try:
+            worksync.run(test=test, allow_deletes=allow_deletes)
+        except Exception:
+            log.exception("work account copy failed")
+        return sync.run(trigger, allow_deletes)
+    finally:
+        _job.release()
+
 def _on_change(removed=(), upserted=()):
     runner.apply_change(removed=removed, upserted=upserted)     # keep the pages current, no re-download
     sync.after_write(removed=removed, upserted=upserted)       # page edits become the new sync base
@@ -84,7 +100,8 @@ def scheduler():
                 last = key
                 if msgraph.status()["state"] == "ok" or google.status()["state"] == "ok":
                     runner.start("nightly")
-            if s.get("sync_enabled") and not runner.progress["running"] and not writer.busy.get("cleanup"):
+            if s.get("sync_enabled") and not runner.progress["running"] and not writer.busy.get("cleanup") \
+                    and not job_running():
                 last_sync = (store.q("SELECT started FROM sync_runs ORDER BY id DESC LIMIT 1") or [{"started": 0}])[0]
                 if time.time() - (last_sync["started"] or 0) >= int(s.get("sync_minutes", 60)) * 60 \
                         and msgraph.status()["state"] == "ok" and google.status()["state"] == "ok":
@@ -379,6 +396,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect("/")
             return self._send(200, web.signin_microsoft(work_device.state, base="/signin/work", work=True))
         if path == "/signin/work/done":
+            if not msgraph.WORK.configured():
+                return self._redirect("/")
             if work_device.state.get("status") == "done":
                 work_device.state = {}
                 return self._redirect("/")
@@ -553,11 +572,7 @@ class Handler(BaseHTTPRequestHandler):
                     plan = cleanup.build_plan()
                     return self._json({"plan_id": plan["plan_id"], "counts": plan["counts"]})
                 if path == "/api/sync/run":         # inside test_only(): only test contacts are written
-                    try:
-                        worksync.run(test=True)
-                    except Exception:
-                        log.exception("work account copy failed")
-                    rid = sync.run("api")
+                    rid = sync_job("api", test=True)
                     run = (store.q("SELECT * FROM sync_runs WHERE id=?", (rid,)) or [None])[0] if rid else None
                     return self._json({"run": run} if run else {"error": "a sync run is already going"},
                                       200 if run else 409)
@@ -698,6 +713,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(502, web.signin_microsoft({}, f"Couldn't get a code from Microsoft: {e}"))
             return self._redirect("/signin/microsoft")
         if path == "/signin/work":
+            if not msgraph.WORK.configured():
+                return self._redirect("/")
             try:
                 work_device.start()
             except Exception as e:
