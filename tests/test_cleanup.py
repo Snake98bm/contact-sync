@@ -482,12 +482,30 @@ def test_work_copies_are_left_alone():
     # a row from the earlier plan (made before she was a work copy) is refused when applied
     assert cleanup.read_only(rows[0], worksync.copied_ids())
     assert not cleanup.read_only({"members": [{"side": "google", "id": "people/c-greg"}]}, worksync.copied_ids())
-    # a person you already had, that a work contact was only linked to (created=0), is yours: still cleaned
+    # a person a work contact was linked to (created=0) is also left alone since 0.17.0 (Brad, Dec 14 2026:
+    # "isn't that a work e-mail read only"), with its Microsoft 365 copy
     store.x("UPDATE work_links SET created=0 WHERE work_id='W-wendy'")
     assert worksync.copied_ids() == set()
-    assert [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
+    assert worksync.read_only_ids() == {("google", "people/c-wk"), ("microsoft", "AAM-wk")}
+    assert not [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
     store.x("DELETE FROM work_links WHERE work_id='W-wendy'")
+    assert [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
+    # not linked at all, but an email at the work account's domain: left alone too (and its linked copy)
+    real = worksync.work_domain
+    worksync.work_domain = lambda: "work.example"
+    try:
+        plan = cleanup.build_plan()
+        assert not [i for i in plan["items"] if i["title"] == "Wendy Work"], "work-domain contact offered a fix"
+        assert ["google", "people/c-wk"] in plan["ro_ids"] and ["microsoft", "AAM-wk"] in plan["ro_ids"]
+    finally:
+        worksync.work_domain = real
     store.x("DELETE FROM links WHERE ms_id='AAM-wk'")
+    # a plan from before 0.17.0 (no layout) is refused as a whole, nothing changed
+    old = dict(plan, layout=None)
+    pid = store.x("INSERT INTO cleanup_plans(created, plan) VALUES(?,?)", (0, __import__("json").dumps(old)))
+    cleanup.state["log"] = []
+    cleanup._apply(pid, {i["id"] for i in old["items"]}, None)
+    assert "older version" in cleanup.state["log"][-1], cleanup.state["log"]
 
 
 def test_one_card_per_person_says_exactly_what_changes():

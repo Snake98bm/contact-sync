@@ -36,6 +36,7 @@ import writer
 log = logging.getLogger("cleanup")
 LABEL = {"microsoft": "Microsoft 365", "google": "Google"}
 ORDER = ("tidy", "address", "combine", "shared", "copy", "label", "category")
+PLAN_LAYOUT = 2           # 2 = 0.17.0: one card per person, work contacts by link and domain left out
 PAUSE = 0.2               # between items, per worker (net.py also paces each service and slows on 429)
 
 SCHEMA = """
@@ -328,7 +329,7 @@ def build_plan(progress=None):
     data, _, names = sync._fetch()
     region = store.load_settings().get("default_region", "US")
     contacts = [sync.common(s, raw, names) for s in sync.SIDES for raw in data[s].values()]
-    ro = worksync.copied_ids()              # copies of the read-only work account: left alone
+    ro = worksync.read_only_ids(contacts)   # anything from the read-only work account: left alone
     contacts = [c for c in contacts if (c["side"], c["id"]) not in ro]
     rep = clean.analyse(contacts, region, sync.link_pairs())
     linked = {("microsoft", lk["ms_id"]) for lk in sync.links()} | {("google", lk["g_id"]) for lk in sync.links()}
@@ -497,6 +498,7 @@ def build_plan(progress=None):
                                                        i.get("pkey") or "", ORDER.index(i["kind"]))), 1):
         i["id"] = n
     plan = {"created": time.time(), "items": sorted(items, key=lambda i: i["id"]), "readonly": len(ro),
+            "ro_ids": sorted([s, i] for s, i in ro), "layout": PLAN_LAYOUT,
             "counts": {k: sum(1 for i in items if i["kind"] == k) for k in ORDER}}
     pid = store.x("INSERT INTO cleanup_plans(created, plan) VALUES(?,?)", (plan["created"], json.dumps(plan)))
     plan["plan_id"] = pid
@@ -643,7 +645,7 @@ def _backup_affected(items):
 
 
 def read_only(item, ro):
-    """An item that would change a copy of the read-only work account (ro = worksync.copied_ids())."""
+    """An item that would change a contact of the read-only work account (ro = worksync.read_only_ids())."""
     return any((m["side"], m["id"]) in ro for m in item.get("members") or [])
 
 
@@ -651,11 +653,17 @@ def _apply(plan_id, selected, backup_runner):
     selected = _choices(selected)
     region = store.load_settings().get("default_region", "US")
     ok = failed = skipped = 0
-    ro = worksync.copied_ids()                       # read-only work copies: never changed, even from an old plan
+    ro = worksync.read_only_ids()                    # read-only work contacts: never changed, even from an old plan
     writer.busy["cleanup"] = True                    # sync runs skip while this is set
     try:
         if writer.mode() != "on":
             raise writer.Refused("Write mode must be “on” (Settings) to clean up real contacts.")
+        plan_row = store.q("SELECT plan FROM cleanup_plans WHERE id=?", (plan_id,))
+        stored = json.loads(plan_row[0]["plan"]) if plan_row else {}
+        if stored.get("layout") != PLAN_LAYOUT:
+            raise writer.Refused("This plan was made by an older version of the page. Nothing was changed: "
+                                 "press “Rebuild the plan from the accounts now” and choose again.")
+        ro |= {tuple(x) for x in stored.get("ro_ids") or []}   # incl. work-domain contacts found at build time
         waited = 0
         while writer.busy.get("sync") and waited < 900:   # a sync run already going: let it finish first
             state["step"] = "Waiting for a sync run to finish"

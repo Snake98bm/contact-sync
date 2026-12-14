@@ -1397,9 +1397,13 @@ def cleanup_page(plan, st, write_mode, msg="", error="", people=None):
     b.append(f"<p class='sub'>Plan made {when(plan['created'])} from both accounts. A backup is taken before "
              f"anything changes, and every change is kept in the contact's history (or the recycle bin), so it can "
              f"be undone.</p>"
-             + (f"<p class='muted small'>{plan['readonly']} contacts copied from the work account are left out: the "
-                "work account is read only, and its copies are not changed here.</p>" if plan.get("readonly") else "")
+             + (f"<p class='muted small'>{plan['readonly']} work contacts are left out (copied from or linked to the "
+                "work account, or with a work email): the work account is read only, and they are not changed "
+                "here.</p>" if plan.get("readonly") else "")
              + f"<p>{build}</p>")
+    if plan.get("layout") != 2:
+        b.append("<div class='banner err'><b>This plan was made by an older version.</b> Rebuild it (button above) "
+                 "before applying: the older plan can't be applied.</div>")
     b.append(f'<form method="post" action="/cleanup/apply" id="cf"><input type="hidden" name="plan_id" '
              f'value="{plan["plan_id"]}">')
     import cleanup
