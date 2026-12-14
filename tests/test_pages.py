@@ -214,6 +214,14 @@ def test_phone_rows_on_the_edit_page():
     assert web.parse_edit_form({"given": "J", "phones": "(555) 555-0100 | home"}.get)["phones"][0]["type"] == "home"
 
 
+def test_favicon_is_a_real_ico_and_pages_link_it():
+    import icon
+    data, ctype = icon.get("favicon.ico")
+    assert ctype == "image/x-icon" and data[:4] == b"\x00\x00\x01\x00" and data[4] == 3, data[:8]
+    h = web.page("x", "/", "")
+    assert '/favicon.ico?v=' in h and '/favicon.svg?v=' in h and '/apple-touch-icon.png?v=' in h
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

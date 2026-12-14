@@ -99,8 +99,9 @@ if(!s.job.running){location.reload()}else{const e=document.getElementById('prog'
 catch(e){}},2500)</script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Contact Sync</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.ico" sizes="32x32">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.ico?v={VERSION}" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg?v={VERSION}" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v={VERSION}"><link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0d8078"><meta name="apple-mobile-web-app-title" content="Contacts">
 <style>{CSS}</style></head><body><header><div class="wrap top"><div class="brand"><img src="/favicon.svg" alt="">
 Contact Sync</div><nav>{nav}</nav></div></header><main class="wrap">{body}
