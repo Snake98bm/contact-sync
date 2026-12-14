@@ -313,6 +313,13 @@ def street_differs(typed, census_street):
     return _street_words(typed) != _street_words(census_street)
 
 
+def only_type_added(typed, census_street):
+    """True when the Census street is the typed one plus a street type at the end ('1001 N. Demaree' ->
+    '1001 N Demaree Rd'): same house number, direction and name, so nothing to doubt."""
+    t, c = _street_words(typed), _street_words(census_street)
+    return len(c) == len(t) + 1 and c[:-1] == t and c[-1] in {_ABBR.get(x, x) for x in STREET_TYPES}
+
+
 def city_zips(addresses):
     """(city, state) -> ZIP, only for towns where all your contacts with a ZIP have the same one
     (a small town; a city with several ZIPs gets no guess)."""
@@ -455,10 +462,15 @@ def fix(a, lookup=True, zip_city=None, city_zip=None, osm_lookup=False):
                 confident = False                        # changes what's there: the owner decides
             if got.get("street") and (used != core or guessed or street_differs(core, got["street"])):
                 a["street"] = "\n".join([got["street"] + (f" {unit}" if unit else "")] + lines[1:])
-                how.append(("street type guessed: the Census Bureau knows it as " if guessed else
-                            "street put in order as the Census Bureau knows it: " if used != core else
-                            "street differs from what the Census Bureau has: ") + got["street"])
-                confident = False
+                if not guessed and used == core and only_type_added(core, got["street"]):
+                    # only the street type was missing ("1001 N. Demaree" -> "1001 N Demaree Rd"); a suite
+                    # stays on its line: the Census Bureau never has suites, which is no reason to doubt it
+                    how.append(f"added the street type: {got['street']} (Census)")
+                else:
+                    how.append(("street type guessed: the Census Bureau knows it as " if guessed else
+                                "street put in order as the Census Bureau knows it: " if used != core else
+                                "street differs from what the Census Bureau has: ") + got["street"])
+                    confident = False
         elif failed:
             how.append(f"the address lookup failed ({failed}): rebuild the plan later to try again")
             confident = False
