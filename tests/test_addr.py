@@ -314,6 +314,19 @@ def test_foreign_postal_code_is_not_a_zip():
     assert after == berlin and not how and mexico["region"] == "", (after, how)
 
 
+def test_only_street_type_missing_is_confident_and_keeps_suite():
+    real = addr.census
+    addr.census = lambda a, **kw: {"city": "Visalia", "region": "CA", "postal": "93291", "street": "1001 N Demaree Rd",
+                                   "matched": "1001 N DEMAREE RD, VISALIA, CA, 93291"}
+    try:
+        got, how, sure = addr.fix({"type": "work", "street": "1001 N. Demaree\nSuite 12", "city": "Visalia",
+                                   "country": "United States"})
+    finally:
+        addr.census = real
+    assert sure and got["street"] == "1001 N Demaree Rd\nSuite 12" and got["postal"] == "93291", (got, how)
+    assert not addr.only_type_added("1001 Demaree", "1001 N Demaree Rd")      # a direction added: still review
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
