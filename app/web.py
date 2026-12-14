@@ -52,6 +52,9 @@ input.wide{width:100%}input[type=password]{width:100%;max-width:320px}
 .hint{color:var(--muted);font-size:13px;margin-top:3px}.check{display:flex;gap:8px;align-items:center;font-weight:600;margin-top:14px}
 .code{font:600 28px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em;background:var(--bg);
 border:1px dashed var(--line);border-radius:10px;padding:10px 16px;display:inline-block;margin:8px 0}
+.fixcard.review{background:var(--warnbg)}.fixcard:has(input[value=delete_contact]:checked){background:var(--badbg)}
+.fixcard:has(input[value=leave]:checked) table.chg,.fixcard:has(.k-fix:not(:checked)) table.chg{opacity:.5}
+table.chg{margin:8px 0}table.chg td{padding:6px 8px}.fixcard .rm.ad{margin-top:2px}
 a{color:var(--accent)}.break{word-break:break-all}details{margin:6px 0}summary{cursor:pointer}
 """
 
@@ -96,8 +99,9 @@ if(!s.job.running){location.reload()}else{const e=document.getElementById('prog'
 catch(e){}},2500)</script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Contact Sync</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.ico" sizes="32x32">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.ico?v={VERSION}" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg?v={VERSION}" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v={VERSION}"><link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0d8078"><meta name="apple-mobile-web-app-title" content="Contacts">
 <style>{CSS}</style></head><body><header><div class="wrap top"><div class="brand"><img src="/favicon.svg" alt="">
 Contact Sync</div><nav>{nav}</nav></div></header><main class="wrap">{body}
@@ -1112,8 +1116,6 @@ value is kept in the conflict list below.</li>
 # ---------- cleanup ----------
 
 KIND_TITLE = {
-    "tidy": ("Tidy up contacts", "Remove “Contact Imported” notes blocks, “Last, First” → “First Last”, phones as "
-             "+1 (559) 555-1234, lowercase emails, fix codes like &amp;amp;."),
     "combine": ("Combine copies of the same person", "Every email, phone, address and note is kept; one copy per "
                 "account remains and extra copies go to the recycle bin; the two accounts are linked for sync. "
                 "Unticked ones need a look: the names differ."),
@@ -1121,10 +1123,9 @@ KIND_TITLE = {
                "staff, so each starts as “keep them separate”. To take the number or email off someone, tick "
                "them (it's removed from both their Microsoft and Google copies; their other numbers stay). "
                "“Combine” merges them into one contact like the section above."),
-    "address": ("Fix addresses", "Addresses typed into the street box are split into city, state and ZIP; a "
-                "missing state comes from the ZIP; a missing ZIP, city or state is looked up with the US Census "
-                "Bureau, then OpenStreetMap when the Census has no match (only the street, city and state are sent). Ticked ones are confident; the boxes are "
-                "editable, so you can correct any of them or fill in an unticked one by hand and tick it."),
+    "fix": ("Fix contacts", "One card per person, with both accounts together. Each line is the exact change; "
+            "the tags say which account's copy gets it (both, when the two copies hold the same thing). Nothing "
+            "changes until you press Apply."),
     "copy": ("Copy contacts that are only in one account", "Created in the other account and linked for sync."),
     "label": ("Remove a Google label", "Only the label goes; its contacts keep everything else."),
     "category": ("Copy a Google label to Outlook", "Adds an Outlook category to the Outlook copies of its members."),
@@ -1214,55 +1215,112 @@ def _is_review(i):
                                     for k in ("street", "city", "region", "postal", "country"))
 
 
-def _address_rows(items, people=None):
-    """Each address: before, and editable boxes holding the proposed fix. One person's addresses sit together
-    under one heading."""
-    import itertools
-    rows = []
-    persons = [list(g) for _, g in itertools.groupby(items, key=lambda i: i["title"])]
-    # yellow (fix to check) first, then the confident ones, then those nothing could be worked out for
-    persons.sort(key=lambda g: 0 if any(_is_review(i) for i in g) else 1 if any(i["default"] for i in g) else 2)
-    for grp in persons:
-        title = grp[0]["title"]
-        if len(grp) > 1:
-            sides = {m["side"] for i in grp for m in i["members"]}
-            rows.append(f"<tr class='person'><td></td><td colspan='2'><b>{esc(title)}</b> "
-                        + " ".join(pill(*SIDE[s]) for s in ("microsoft", "google") if s in sides)
-                        + f" <span class='muted small'>· {len(grp)} addresses to check</span>" + _card(grp[0], people or {}) + "</td></tr>")
-        rows += [_address_row(i, show_name=len(grp) == 1, people=people) for i in grp]
-    return ("<div class='card'><table><tr><th></th><th>Address (editable)</th><th>What was done</th></tr>"
-            + "".join(rows) + "</table></div>")
+# ---------- one card per person: every exact change, tagged with the account(s) it is for ----------
+
+def _sides(sides):
+    return " ".join(pill(*SIDE[x]) for x in ("microsoft", "google") if x in sides)
 
 
-def _address_row(i, show_name=True, people=None):
+def _change_row(field, before, after, sides, note="", extra=""):
+    left = f"<s class='muted'>{esc(before)}</s> → " if before else ""
+    return (f"<tr><td class='muted' style='width:96px'>{esc(field)}</td><td>{left}<b>{esc(after)}</b>"
+            + (f" <span class='muted'>{esc(note)}</span>" if note else "") + extra
+            + f"</td><td style='white-space:nowrap;text-align:right'>{_sides(sides)}</td></tr>")
+
+
+def _addr_text(a):
+    return ", ".join(x for x in ((a.get("street") or "").replace("\n", " / "), a.get("city"), a.get("region"),
+                                 a.get("postal"), a.get("country")) if x)
+
+
+def _addr_change(i):
+    """An address line of a person's card: before → after, its own choice, and the editable boxes."""
     n, a, b = i["id"], i.get("after") or {}, i.get("before") or {}
-    before = ", ".join(x for x in ((b.get("street") or "").replace("\n", " / "), b.get("city"), b.get("region"),
-                                   b.get("postal"), b.get("country")) if x)
-    who = " ".join(pill(*SIDE[m["side"]]) for m in i["members"])
-    tick = f"document.getElementById('a{n}').checked=true"
-    box = lambda k, ph, w: (f"<input type='text' name='addr_{n}_{k}' value='{esc(a.get(k, ''))}' placeholder='{ph}' "
-                            f"style='width:{w}px' onchange=\"{tick}\">")
-    # a fix was found but it isn't sure (ZIP correction, street suggestion, guess): yellow, for review
     review = _is_review(i)
-    typ = esc((i.get("addr_type") or "").title())
-    head = f"{esc(i['title'])} {who}" if show_name else f"<b>{typ or 'Address'}</b> {who}"
-    return (
-        f"<tr class='{'review' if review else ''}{'' if show_name else ' sub'}'><td><input type='checkbox' name='item' "
-        f"value='{n}' id='a{n}' class='k-address'{' checked' if i['default'] else ''}></td><td>{head}"
-        f"{REVIEW_PILL if review else ''}"
-        f"<div class='muted small'>{typ + ' · ' if show_name else ''}was: {esc(before) or '(empty)'}</div>"
-        f"{_card(i, people or {}) if show_name else ''}"
-        f"<textarea name='addr_{n}_street' rows='{max(1, (a.get('street') or '').count(chr(10)) + 1)}' "
-        f"style='width:100%;max-width:420px;margin-top:4px' onchange=\"{tick}\">"
-        f"{esc(a.get('street', ''))}</textarea><div class='bar'>{box('city', 'City', 140)}{box('region', 'State', 60)}"
-        f"{box('postal', 'ZIP', 90)}{box('country', 'Country', 120)}</div>"
-        f"<div class='small rm'>"
-        + "".join(f"<label style='margin-right:14px'><input type='radio' name='addr_{n}_do' value='{v}'"
-                  f"{' checked' if v == 'fix' else ''} onchange=\"{tick}\"> {t}</label>"
-                  for v, t in (("fix", "Fix it"), ("remove", "Remove this address"),
-                               ("delete_contact", "Delete this contact (to the recycle bin)")))
-        + "</div></td>"
-        f"<td class='small'>{esc(i['detail'])}</td></tr>")
+    tick = f"document.getElementById('f{i['_card']}').checked=true"
+    pick = f"document.getElementById('a{n}fix').checked=true;{tick}"
+    box = lambda k, ph, w: (f"<input type='text' name='addr_{n}_{k}' value='{esc(a.get(k, ''))}' placeholder='{ph}' "
+                            f"style='width:{w}px' onchange=\"{pick}\">")
+    start = "fix" if i["default"] else "keep"
+    choose = "".join(
+        f"<label><input type='radio' name='addr_{n}_do' value='{v}' id='a{n}{v}'{' checked' if v == start else ''}"
+        f"{f' onchange={chr(34)}{tick}{chr(34)}' if v != 'keep' else ''}> {t}</label>"
+        for v, t in (("fix", "Use this fix"), ("remove", "Remove this address"), ("keep", "Leave this address as is")))
+    edit = (f"<details class='small'><summary>Edit the new address</summary>"
+            f"<textarea name='addr_{n}_street' rows='{max(1, (a.get('street') or '').count(chr(10)) + 1)}' "
+            f"style='width:100%;max-width:420px;margin-top:4px' onchange=\"{pick}\">{esc(a.get('street', ''))}</textarea>"
+            f"<div class='bar'>{box('city', 'City', 140)}{box('region', 'State', 60)}{box('postal', 'ZIP', 90)}"
+            f"{box('country', 'Country', 120)}</div></details>")
+    typ = (i.get("addr_type") or "").title()
+    extra = (f"<div class='small muted'>{esc(i.get('detail') or '')}</div>"
+             + (" <span class='pill p-warn'>Not sure: check it</span>" if review else "")
+             + f"<div class='small rm ad'>{choose}</div>{edit}")
+    return _change_row(f"Address ({typ})" if typ else "Address", _addr_text(b) or "(empty)", _addr_text(a) or "(empty)",
+                       {m["side"] for m in i["members"]}, extra=extra), review
+
+
+def _fix_card(card, people):
+    """One person: every tidy change (both accounts, merged when the same) and every address fix."""
+    k = card[0]["id"]
+    lines, rows, any_review = {}, [], False
+    for i in card:
+        i["_card"] = k
+        if i["kind"] == "tidy":
+            chs = i.get("changes")
+            if chs is None:                        # a plan made before this page: only the summary exists
+                chs = [{"field": "Tidy", "before": "", "after": i.get("detail") or ""}]
+            for x in chs:
+                lines.setdefault((x["field"], x["before"], x["after"]), set()).add(i["members"][0]["side"])
+    order = ("Name", "Company", "Job title", "Phone", "Email", "Address", "Notes")
+    rows = [_change_row(f, b, a, sides) for (f, b, a), sides in
+            sorted(lines.items(), key=lambda x: order.index(x[0][0]) if x[0][0] in order else len(order))]
+    for i in card:
+        if i["kind"] == "address":
+            row, review = _addr_change(i)
+            rows.append(row)
+            any_review |= review
+    sides = {m["side"] for i in card for m in (i.get("person") or i["members"])}
+    ticked = any(i["default"] for i in card)
+    n = len(rows)
+    do = "".join(
+        f"<label><input type='radio' name='fix_{k}_do' value='{v}'{' checked' if v == 'fix' else ''}> {t}</label>"
+        for v, t in (("fix", f"Make {'these ' + str(n) + ' changes' if n != 1 else 'this change'}"),
+                     ("leave", "Leave this contact alone"),
+                     ("delete_contact", "Delete this contact (every copy, to the recycle bin)")))
+    return (f"<div class='card pad fixcard{' review' if any_review else ''}' style='margin-bottom:10px'>"
+            f"<div class='bar'><input type='checkbox' name='fix' value='{k}' id='f{k}' class='k-fix'"
+            f"{' checked' if ticked else ''}><b style='font-size:16px'>{esc(card[0]['title'])}</b>{_sides(sides)}"
+            + (" <span class='pill p-warn'>Check this</span>" if any_review else "") + "</div>"
+            f"<table class='small chg'>{''.join(rows)}</table><div class='small rm'>{do}</div>"
+            + _card(card[0], people) + "</div>")
+
+
+def _plural(n, word):
+    if n == 1:
+        return f"1 {word}"
+    many = {"person": "people"}.get(word) or (word[:-1] + "ies" if word.endswith("copy") else word + "s")
+    return f"{n} {many}"
+
+
+def _combine_result(i):
+    """What the combined contact will hold, and which account each thing is new to."""
+    r = i.get("result")
+    if not r:
+        return ""
+    new = lambda x: (" <span class='muted'>(new to " + " and ".join(SIDE[s][0] for s in x["new_to"]) + ")</span>"
+                     if x.get("new_to") else "")
+    vals = lambda xs, typed=False: ", ".join(
+        esc(x["value"]) + (f" ({esc(x['type'])})" if typed and x.get("type") else "") + new(x) for x in xs)
+    both = len(r["sides"]) == 2
+    rows = [f"<tr><td class='muted' style='width:96px'>Result</td><td><b>One contact "
+            + ("in each account, linked for sync" if both else "in " + SIDE[r["sides"][0]][0]) + "</b></td></tr>"]
+    for label, xs, typed in (("Phones", r["phones"], True), ("Emails", r["emails"], False), ("Addresses", r["addr"], False)):
+        if xs:
+            rows.append(f"<tr><td class='muted'>{label}</td><td>{vals(xs, typed)}</td></tr>")
+    for side, extra in (r.get("extra") or {}).items():
+        rows.append(f"<tr><td class='muted'>Removed</td><td>{_plural(extra, 'extra ' + SIDE[side][0] + ' copy')} → "
+                    "recycle bin (everything on it is kept above)</td></tr>")
+    return f"<table class='small chg'>{''.join(rows)}</table>"
 
 
 def _shared_cards(items, people=None):
@@ -1339,51 +1397,62 @@ def cleanup_page(plan, st, write_mode, msg="", error="", people=None):
     b.append(f"<p class='sub'>Plan made {when(plan['created'])} from both accounts. A backup is taken before "
              f"anything changes, and every change is kept in the contact's history (or the recycle bin), so it can "
              f"be undone.</p>"
-             + (f"<p class='muted small'>{plan['readonly']} contacts copied from the work account are left out: the "
-                "work account is read only, and its copies are not changed here.</p>" if plan.get("readonly") else "")
+             + (f"<p class='muted small'>{plan['readonly']} work contacts are left out (copied from or linked to the "
+                "work account, or with a work email): the work account is read only, and they are not changed "
+                "here.</p>" if plan.get("readonly") else "")
              + f"<p>{build}</p>")
+    if plan.get("layout") != 2:
+        b.append("<div class='banner err'><b>This plan was made by an older version.</b> Rebuild it (button above) "
+                 "before applying: the older plan can't be applied.</div>")
     b.append(f'<form method="post" action="/cleanup/apply" id="cf"><input type="hidden" name="plan_id" '
              f'value="{plan["plan_id"]}">')
-    for kind in ("tidy", "address", "combine", "shared", "copy", "label", "category"):
+    import cleanup
+    cards = cleanup.fix_cards(plan["items"])
+    counts = {k: sum(1 for i in plan["items"] if i["kind"] == k) for k in ("combine", "shared", "copy")}
+    tiles = [(len(cards), "people to fix", "#fix")] + [(counts[k], t, "#" + k) for k, t in
+                                                         (("combine", "to combine"), ("shared", "shared numbers/emails"),
+                                                          ("copy", "to copy"))]
+    b.insert(-1, "<div class='tiles'>" + "".join(f"<a class='tile' href='{h}'><b>{n}</b><span>{t}</span></a>"
+                                                  for n, t, h in tiles if n) + "</div>")
+    if cards:
+        on = sum(1 for c in cards if any(i["default"] for i in c))
+        rev = sum(1 for c in cards if any(_is_review(i) for i in c))
+        title, intro = KIND_TITLE["fix"]
+        b.append(f"<h2 id='fix'>{esc(title)} <span class='muted'>({_plural(len(cards), 'person')}, {on} ticked)</span></h2>"
+                 + (f"<p class='small'>{pill(f'{rev} to review', 'warn')} yellow cards have an address fix that isn't "
+                    "certain: check it, choose “Use this fix”, and tick the card.</p>" if rev else "")
+                 + f"<p class='muted small'>{intro} <a href='#' onclick=\"document.querySelectorAll('.k-fix')"
+                 f".forEach(x=>x.checked=true);return false\">tick all</a> · <a href='#' onclick=\"document"
+                 f".querySelectorAll('.k-fix').forEach(x=>x.checked=false);return false\">untick all</a></p>")
+        # people with a fix to check first, then the rest by name
+        cards.sort(key=lambda c: (0 if any(_is_review(i) for i in c) else 1))
+        b += [_fix_card(c, people or {}) for c in cards]
+    for kind in ("combine", "shared", "copy", "label", "category"):
         items = [i for i in plan["items"] if i["kind"] == kind]
         if not items:
             continue
         title, intro = KIND_TITLE[kind]
-        if kind == "address":
-            on = sum(1 for i in items if i["default"])
-            rev = sum(1 for i in items if _is_review(i))
-            b.append(f"<h2>{esc(title)} <span class='muted'>({on} of {len(items)} ticked)</span></h2>"
-                     + (f"<p class='small'>{pill(f'{rev} to review', 'warn')} yellow rows have a fix that isn't "
-                        "certain: check it, then tick it.</p>" if rev else "") +
-                     f"<p class='muted small'>{intro} <a href='#' onclick=\"document.querySelectorAll('.k-address')"
-                     f".forEach(x=>x.checked=true);return false\">tick all</a> · <a href='#' onclick=\"document"
-                     f".querySelectorAll('.k-address').forEach(x=>x.checked=false);return false\">untick all</a></p>")
-            b.append(_address_rows(items, people))
-            continue
         if kind == "shared":
-            b.append(f"<h2>{esc(title)} <span class='muted'>({len(items)})</span></h2><p class='muted small'>{intro}</p>")
+            b.append(f"<h2 id='shared'>{esc(title)} <span class='muted'>({len(items)})</span></h2><p class='muted small'>{intro}</p>")
             b.append(_shared_cards(items, people))
             continue
         on = sum(1 for i in items if i["default"])
         rows = []
+        makes = lambda i: (f"<div class='muted'>With: {esc(', '.join(i['makes']))}</div>"
+                           if kind == "copy" and i.get("makes") else "")
         for i in items:
             who = " ".join(pill(*SIDE[m["side"]]) for m in i["members"][:6]) or ""
             names = ", ".join(sorted({m["name"] for m in i["members"] if m["name"]}))
             look = (f" · <a href='/contacts?q={urllib.parse.quote(i['members'][0]['name'] or '')}' target='_blank'>"
                     f"see the copies</a>") if kind == "combine" and i["members"] else ""
-            n, tick = i["id"], f"document.getElementById('t{i['id']}').checked=true"
-            # tidy rows: fix it, or send the whole contact (both accounts) to the recycle bin instead
-            do = ("<div class='small rm'>" + "".join(
-                f"<label style='margin-right:14px'><input type='radio' name='tidy_{n}_do' value='{v}'"
-                f"{' checked' if v == 'fix' else ''} onchange=\"{tick}\"> {t}</label>"
-                for v, t in (("fix", "Fix it"), ("delete_contact", "Delete this contact (to the recycle bin)")))
-                + "</div>") if kind == "tidy" else ""
+            n = i["id"]
             rows.append(f"<tr><td><input type='checkbox' name='item' value='{n}' id='t{n}' class='k-{kind}'"
                         f"{' checked' if i['default'] else ''}></td><td>{esc(i['title'])}"
                         + (f"<div class='muted small'>{esc(names)}</div>" if names and names != i['title'] else "")
-                        + (_name_editor(i) if kind == "combine" else "") + _card(i, people or {}) + do
-                        + f"</td><td>{who}</td><td class='small'>{esc(i['detail'])}{look}</td></tr>")
-        b.append(f"<h2>{esc(title)} <span class='muted'>({on} of {len(items)} ticked)</span></h2>"
+                        + (_combine_result(i) if kind == "combine" else "")
+                        + (_name_editor(i) if kind == "combine" else "") + _card(i, people or {})
+                        + f"</td><td>{who}</td><td class='small'>{esc(i['detail'])}{makes(i)}{look}</td></tr>")
+        b.append(f"<h2 id='{kind}'>{esc(title)} <span class='muted'>({on} of {len(items)} ticked)</span></h2>"
                  f"<p class='muted small'>{intro} <a href='#' onclick=\"document.querySelectorAll('.k-{kind}')"
                  f".forEach(x=>x.checked=true);return false\">tick all</a> · <a href='#' onclick=\"document"
                  f".querySelectorAll('.k-{kind}').forEach(x=>x.checked=false);return false\">untick all</a></p>"

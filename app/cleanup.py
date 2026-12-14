@@ -36,6 +36,7 @@ import writer
 log = logging.getLogger("cleanup")
 LABEL = {"microsoft": "Microsoft 365", "google": "Google"}
 ORDER = ("tidy", "address", "combine", "shared", "copy", "label", "category")
+PLAN_LAYOUT = 2           # 2 = 0.17.0: one card per person, work contacts by link and domain left out
 PAUSE = 0.2               # between items, per worker (net.py also paces each service and slows on 429)
 
 SCHEMA = """
@@ -140,6 +141,111 @@ def tidy(c, region="US"):
     return rec, [r for r in reasons if not r.startswith("keep")], [r for r in reasons if r.startswith("keep")]
 
 
+# ---------- what exactly changes (shown on the page and in the "what happened" log) ----------
+
+def _pkey(v, region):
+    e164, ext = clean.norm_phone(v, region)
+    return (e164, ext) if e164 else " ".join((v or "").split()).lower()
+
+
+def changes(c, rec, region="US"):
+    """The exact before → after of tidying one contact: [{"field", "before", "after"}]. before "" = an
+    action with nothing to show on the left (like removing the import block)."""
+    out = []
+    add = lambda field, before, after: out.append({"field": field, "before": before, "after": after})
+    old = model.editable(c)
+    shown = c.get("shown_as") or ""
+    before_name = shown if c["side"] == "google" and ", " in shown else model.display_name(
+        {k: old.get(k) or "" for k in ("given", "middle", "family", "company")})
+    after_name = model.display_name(rec)
+    if before_name and after_name and before_name != after_name:
+        add("Name", before_name, after_name)
+    for k, label in (("company", "Company"), ("title", "Job title")):
+        if (old.get(k) or "") != (rec.get(k) or ""):
+            add(label, old.get(k) or "", rec.get(k) or "(empty)")
+    # phones: each old number to what it becomes (reformatted, or dropped as a repeat), and any new one
+    new_by = {}
+    for p in rec.get("phones") or []:
+        new_by.setdefault(_pkey(p["value"], region), p["value"])
+    used = set()
+    for p in old.get("phones") or []:
+        k = _pkey(p["value"], region)
+        after = new_by.get(k)
+        if k in used:
+            add("Phone", p["value"], f"removed (same number as {after})" if after else "removed")
+        elif after is not None and after != p["value"]:
+            add("Phone", p["value"], after)
+        used.add(k)
+    old_keys = {_pkey(p["value"], region) for p in old.get("phones") or []}
+    for k, v in new_by.items():
+        if k not in old_keys:
+            add("Phone", "", f"add {v}" + (" (moved out of the company field)"
+                                           if _pkey(old.get("company") or "", region) == k else ""))
+    # emails
+    seen = set()
+    for e in old.get("emails") or []:
+        low = e.strip().lower()
+        if low in seen:
+            add("Email", e, "removed (listed twice)")
+        elif e != low:
+            add("Email", e, low)
+        seen.add(low)
+    # addresses listed twice
+    left = {model.addr_line(a).lower() for a in rec.get("addr") or []}
+    for a in old.get("addr") or []:
+        line = model.addr_line(a)
+        if line.lower() not in left:
+            add("Address", line, "removed (the same address is listed twice)")
+    if (old.get("notes") or "") != (rec.get("notes") or ""):
+        own, block = clean.split_import_block(old.get("notes") or "")
+        n = len([x for x in block.splitlines() if x.strip()])
+        add("Notes", "", f"remove the “Contact Imported” block ({n} line{'s' if n != 1 else ''})"
+            + ("; your own note above it stays" if own else ""))
+    return out
+
+
+def change_text(chs):
+    """One line for the log: 'phone 5595550142 → +1 (559) 555-0142; email ...'."""
+    return "; ".join(f"{x['field'].lower()} {x['before']} → {x['after']}" if x["before"]
+                     else f"{x['field'].lower()}: {x['after']}" for x in chs)
+
+
+def fix_cards(items):
+    """Tidy and address items grouped into one card per person (both accounts together), in plan order.
+    An item from an older plan (no "pkey") is a card of its own."""
+    cards, at = [], {}
+    for i in items:
+        if i["kind"] not in ("tidy", "address"):
+            continue
+        k = i.get("pkey") or f"item{i['id']}"
+        if k not in at:
+            at[k] = len(cards)
+            cards.append([])
+        cards[at[k]].append(i)
+    return cards
+
+
+def _result(contacts, rec, region):
+    """What a combined contact ends up holding, and what each account gains, for the Combine card."""
+    sides = sorted({c["side"] for c in contacts}, key=lambda s: s != "microsoft")
+    had = {s: [c for c in contacts if c["side"] == s] for s in sides}
+
+    def new_to(test):
+        return [s for s in sides if not any(test(c) for c in had[s])]
+    phones = [{"value": clean.pretty_phone(*clean.norm_phone(p["value"], region))
+               if clean.norm_phone(p["value"], region)[0] else p["value"], "type": p.get("type") or "",
+               "new_to": new_to(lambda c, p=p: any(_pkey(x["value"], region) == _pkey(p["value"], region)
+                                                   for x in c.get("phones") or []))}
+              for p in rec.get("phones") or []]
+    emails = [{"value": e, "new_to": new_to(lambda c, e=e: e.lower() in [x.strip().lower() for x in c.get("emails") or []])}
+              for e in rec.get("emails") or []]
+    addrs = [{"value": model.addr_line(a), "new_to": new_to(
+        lambda c, a=a: model.addr_line(a).lower() in [model.addr_line(x).lower() for x in c.get("addr") or []])}
+        for a in rec.get("addr") or []]
+    return {"sides": sides, "phones": phones, "emails": emails, "addr": addrs,
+            "extra": {s: len(had[s]) - 1 for s in sides if len(had[s]) > 1}}
+
+
 def phone_rank(phone_type):
     """Which label wins when one number is listed more than once (owner's order): mobile, work, other, home."""
     t = (phone_type or "other").lower()
@@ -223,7 +329,7 @@ def build_plan(progress=None):
     data, _, names = sync._fetch()
     region = store.load_settings().get("default_region", "US")
     contacts = [sync.common(s, raw, names) for s in sync.SIDES for raw in data[s].values()]
-    ro = worksync.copied_ids()              # copies of the read-only work account: left alone
+    ro = worksync.read_only_ids(contacts)   # anything from the read-only work account: left alone
     contacts = [c for c in contacts if (c["side"], c["id"]) not in ro]
     rep = clean.analyse(contacts, region, sync.link_pairs())
     linked = {("microsoft", lk["ms_id"]) for lk in sync.links()} | {("google", lk["g_id"]) for lk in sync.links()}
@@ -237,6 +343,10 @@ def build_plan(progress=None):
         if kind in ("combine", "shared"):
             item["names"] = name_options([by_id[(c["side"], c["id"])] for c in members
                                           if (c["side"], c["id"]) in by_id])
+        if kind == "combine":
+            full = [by_id[(c["side"], c["id"])] for c in members if (c["side"], c["id"]) in by_id]
+            if full:
+                item["result"] = _result(full, combine_recs([tidy(c, region)[0] for c in full], region), region)
         items.append(item)
 
     # combine: duplicates, then possible matches between one-sided contacts
@@ -291,17 +401,25 @@ def build_plan(progress=None):
         if (p["ms"] == 0 or p["google"] == 0) and not any((c["side"], c["id"]) in in_combine for c in p["members"]):
             c = p["members"][0]
             if len(p["members"]) == 1:
+                rec = tidy(c, region)[0]
+                holds = [x["value"] for x in rec.get("phones") or []] + list(rec.get("emails") or []) \
+                    + [model.addr_line(a) for a in rec.get("addr") or []]
                 add("copy", c["name"] or "(no name)", f"Only in {LABEL[c['side']]} → copy to "
-                    f"{LABEL[sync.OTHER[c['side']]]}", [c], True)
+                    f"{LABEL[sync.OTHER[c['side']]]}", [c], True, makes=holds)
 
     # tidy: every contact that needs a fix. Tidy runs first; combine and copy re-read afterwards.
     def whole(c):                     # every copy of this person (both accounts), for "delete this contact"
         p = person_of.get((c["side"], c["id"]))
         return [{"side": x["side"], "id": x["id"], "name": x["name"]} for x in (p["members"] if p else [c])]
+    def pkey(c):
+        p = person_of.get((c["side"], c["id"]))
+        return p["key"] if p else f"{c['side']}:{c['id']}"
     for c in contacts:
-        _, reasons, notes = tidy(c, region)
+        rec, reasons, notes = tidy(c, region)
         if reasons:
-            add("tidy", c["name"] or "(no name)", "; ".join(reasons), [c], True, side=c["side"], person=whole(c))
+            p = person_of.get((c["side"], c["id"]))
+            add("tidy", (p and p["name"]) or c["name"] or "(no name)", "; ".join(reasons), [c], True,
+                side=c["side"], person=whole(c), pkey=pkey(c), changes=changes(c, rec, region))
         elif notes:
             add("tidy", c["name"] or "(no name)", "; ".join(notes) + " — nothing to change", [c], False,
                 side=c["side"], noop=True)
@@ -355,7 +473,7 @@ def build_plan(progress=None):
             if row["also"]:
                 detail += ("; " if detail else "") + "also written as: " + " | ".join(row["also"])
             add("address", p["name"] or "(no name)", detail, row["members"], row["ok"],
-                addr_type=a.get("type"), street_key=row["keys"][0], street_keys=row["keys"],
+                addr_type=a.get("type"), pkey=p["key"], street_key=row["keys"][0], street_keys=row["keys"],
                 before=a, after=row["after"],
                 person=[{"side": c["side"], "id": c["id"], "name": c["name"]} for c in p["members"]])
 
@@ -374,9 +492,13 @@ def build_plan(progress=None):
             add("category", "Cal-Com", f"Give {len(todo)} Outlook copies of Google “Cal-Com” contacts the Outlook "
                 "category “Cal-Com”", [], True, group=groups["Cal-Com"], category="Cal-Com")
     items = [i for i in items if not i.get("noop")]
-    for n, i in enumerate(sorted(items, key=lambda i: (ORDER.index(i["kind"]), (i["title"] or "").lower())), 1):
+    # tidy + address of one person sit together (one card on the page); tidy before address for each
+    section = lambda k: ORDER.index("tidy" if k == "address" else k)
+    for n, i in enumerate(sorted(items, key=lambda i: (section(i["kind"]), (i["title"] or "").lower(),
+                                                       i.get("pkey") or "", ORDER.index(i["kind"]))), 1):
         i["id"] = n
     plan = {"created": time.time(), "items": sorted(items, key=lambda i: i["id"]), "readonly": len(ro),
+            "ro_ids": sorted([s, i] for s, i in ro), "layout": PLAN_LAYOUT,
             "counts": {k: sum(1 for i in items if i["kind"] == k) for k in ORDER}}
     pid = store.x("INSERT INTO cleanup_plans(created, plan) VALUES(?,?)", (plan["created"], json.dumps(plan)))
     plan["plan_id"] = pid
@@ -402,6 +524,30 @@ def choices_from_form(plan_id, f, form_all):
     items = {i["id"]: i for i in json.loads(row["plan"])["items"]}
     ticked = {int(x) for x in form_all("item") if str(x).isdigit()}
     out = {}
+    # one card per person (tidy + address): ticked, then "make these changes" / "leave it" / "delete"
+    cards = {str(c[0]["id"]): c for c in fix_cards(sorted(items.values(), key=lambda i: i["id"]))}
+    for key in form_all("fix"):
+        card = cards.get(str(key))
+        if not card:
+            continue
+        do = f(f"fix_{key}_do") or "fix"
+        if do == "leave":
+            continue
+        if do == "delete_contact":
+            out[card[0]["id"]] = {"mode": "delete_contact"}
+            continue
+        for i in card:
+            n = i["id"]
+            if i["kind"] == "tidy":
+                out[n] = True
+                continue
+            a_do = f(f"addr_{n}_do") or ("fix" if i["default"] else "keep")
+            if a_do == "remove":
+                out[n] = {"mode": "remove"}
+            elif a_do == "fix":
+                fields = {k: (f(f"addr_{n}_{k}") or "").replace("\r\n", "\n").strip()
+                          for k in ("street", "city", "region", "postal", "country")}
+                out[n] = {"mode": "address", "fields": fields} if any(fields.values()) else True
     for n, i in items.items():
         name = {k: (f(f"{k}_{n}") or "").strip() for k in ("given", "middle", "family", "company")}
         name = name if any(name.values()) else None
@@ -416,7 +562,7 @@ def choices_from_form(plan_id, f, form_all):
                                  and int(x) < len(i.get("people") or [])})
                 if people:
                     out[n] = {"mode": "strip", "people": people}
-        elif n in ticked:
+        elif n in ticked and n not in out:
             if i["kind"] == "combine":
                 out[n] = {"mode": "combine", "name": name}
             elif i["kind"] in ("address", "tidy") and f(f"{'addr' if i['kind'] == 'address' else 'tidy'}_{n}_do") \
@@ -499,7 +645,7 @@ def _backup_affected(items):
 
 
 def read_only(item, ro):
-    """An item that would change a copy of the read-only work account (ro = worksync.copied_ids())."""
+    """An item that would change a contact of the read-only work account (ro = worksync.read_only_ids())."""
     return any((m["side"], m["id"]) in ro for m in item.get("members") or [])
 
 
@@ -507,11 +653,17 @@ def _apply(plan_id, selected, backup_runner):
     selected = _choices(selected)
     region = store.load_settings().get("default_region", "US")
     ok = failed = skipped = 0
-    ro = worksync.copied_ids()                       # read-only work copies: never changed, even from an old plan
+    ro = worksync.read_only_ids()                    # read-only work contacts: never changed, even from an old plan
     writer.busy["cleanup"] = True                    # sync runs skip while this is set
     try:
         if writer.mode() != "on":
             raise writer.Refused("Write mode must be “on” (Settings) to clean up real contacts.")
+        plan_row = store.q("SELECT plan FROM cleanup_plans WHERE id=?", (plan_id,))
+        stored = json.loads(plan_row[0]["plan"]) if plan_row else {}
+        if stored.get("layout") != PLAN_LAYOUT:
+            raise writer.Refused("This plan was made by an older version of the page. Nothing was changed: "
+                                 "press “Rebuild the plan from the accounts now” and choose again.")
+        ro |= {tuple(x) for x in stored.get("ro_ids") or []}   # incl. work-domain contacts found at build time
         waited = 0
         while writer.busy.get("sync") and waited < 900:   # a sync run already going: let it finish first
             state["step"] = "Waiting for a sync run to finish"
@@ -611,7 +763,7 @@ def _do_tidy(item, region, _names):
     if not reasons:
         return ""
     warns = writer.update([m], rec, action="cleanup", note="cleanup: " + "; ".join(reasons))
-    return _noted("; ".join(reasons), warns)
+    return _noted(f"{LABEL[m['side']]}: " + (change_text(changes(c, rec, region)) or "; ".join(reasons)), warns)
 
 
 def _do_combine(item, region, _names):

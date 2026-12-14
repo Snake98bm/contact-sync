@@ -160,11 +160,42 @@ def test_cleanup_rows_show_the_card():
                            people=[{"name": "Jane Example", "members": mem}])]}
     st = {"running": False, "building": False, "done": 0, "total": 0, "log": [], "step": ""}
     h = web.cleanup_page(plan, st, "on", people=people)
+    # an old plan (no person key): address and tidy are each a card of their own, plus the shared card
     assert h.count("Show card") == 3 and h.count("/contacts/abcdef012345") == 3, h.count("Show card")
     assert "Address (Work)" in h and "Springfeld" in h and "a note" in h
-    # tidy rows offer "Delete this contact"; address rows keep theirs
-    assert "name='tidy_2_do' value='delete_contact'" in h and "name='addr_1_do' value='delete_contact'" in h
-    assert "name='tidy_1_do'" not in h and "name='tidy_3_do'" not in h
+    # each card: make the changes / leave it / delete the contact; each address: fix / remove / leave
+    assert "name='fix_1_do' value='delete_contact'" in h and "name='fix_2_do' value='leave'" in h
+    assert "name='addr_1_do' value='remove'" in h and "name='fix_3_do'" not in h
+
+
+def test_cleanup_one_card_per_person_with_exact_changes():
+    mem = lambda s, i: [{"side": s, "id": i, "name": "Jane Example"}]
+    tidy = {"kind": "tidy", "default": True, "title": "Jane Example", "detail": "phone format", "pkey": "abc"}
+    plan = {"plan_id": 7, "created": 0, "applied": None, "result": None, "counts": {}, "items": [
+        dict(tidy, id=1, members=mem("google", "g1"), changes=[
+            {"field": "Name", "before": "Example, Jane", "after": "Jane Example"},
+            {"field": "Phone", "before": "5595550142", "after": "+1 (559) 555-0142"}]),
+        dict(tidy, id=2, members=mem("microsoft", "m1"), changes=[
+            {"field": "Phone", "before": "5595550142", "after": "+1 (559) 555-0142"}]),
+        {"id": 3, "kind": "address", "default": False, "title": "Jane Example", "detail": "looked up ZIP",
+         "pkey": "abc", "members": mem("microsoft", "m1") + mem("google", "g1"), "addr_type": "home",
+         "before": {"street": "1 main st"}, "after": {"street": "1 Main St", "postal": "93721"}},
+        {"id": 4, "kind": "combine", "default": True, "title": "Ann Demo", "detail": "x",
+         "members": mem("microsoft", "m2") + mem("google", "g2") + mem("google", "g3"),
+         "result": {"sides": ["microsoft", "google"], "phones": [{"value": "+1 (559) 555-0190", "type": "work",
+                                                                   "new_to": ["microsoft"]}],
+                    "emails": [], "addr": [], "extra": {"google": 1}}},
+        {"id": 5, "kind": "copy", "default": True, "title": "Carl", "detail": "Only in Google → copy",
+         "members": mem("google", "g4"), "makes": ["carl@example.com"]}]}
+    st = {"running": False, "building": False, "done": 0, "total": 0, "log": [], "step": ""}
+    h = web.cleanup_page(plan, st, "on")
+    assert h.count("class='card pad fixcard") == 1, "Jane should be one card, not one per account"
+    assert h.count("5595550142") == 1 and "+1 (559) 555-0142" in h          # same change on both: one line
+    assert "Example, Jane" in h and "1 main st" in h and "1 Main St, 93721" in h
+    assert "name='fix' value='1'" in h and "Make these 3 changes" in h and "Check this" in h
+    assert "value='keep' id='a3keep' checked" in h                         # an unsure address starts as "leave"
+    assert "new to M365" in h and "1 extra Google copy" in h and "With: carl@example.com" in h
+    assert "Fix it" not in h
 
 
 def test_phone_rows_on_the_edit_page():
@@ -181,6 +212,14 @@ def test_phone_rows_on_the_edit_page():
     assert got == [{"value": "(555) 555-0100", "type": "home"}, {"value": "(555) 555-0101", "type": "main"},
                    {"value": "(555) 555-0102", "type": "work"}], got
     assert web.parse_edit_form({"given": "J", "phones": "(555) 555-0100 | home"}.get)["phones"][0]["type"] == "home"
+
+
+def test_favicon_is_a_real_ico_and_pages_link_it():
+    import icon
+    data, ctype = icon.get("favicon.ico")
+    assert ctype == "image/x-icon" and data[:4] == b"\x00\x00\x01\x00" and data[4] == 3, data[:8]
+    h = web.page("x", "/", "")
+    assert '/favicon.ico?v=' in h and '/favicon.svg?v=' in h and '/apple-touch-icon.png?v=' in h
 
 
 if __name__ == "__main__":

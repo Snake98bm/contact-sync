@@ -197,12 +197,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        # one Cache-Control only: icons say how long they may be kept, everything else is never stored
+        self.send_header("Cache-Control", (headers or {}).get("Cache-Control", "no-store"))
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (headers or {}).items():
-            self.send_header(k, v)
+            if k != "Cache-Control":
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 

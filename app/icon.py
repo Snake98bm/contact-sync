@@ -107,6 +107,21 @@ STATIC = os.environ.get("ICON_DIR", "/app/static")
 FILES = ("favicon.svg", "favicon.ico", "apple-touch-icon.png", "icon-192.png", "icon-512.png")
 
 
+TYPES = {"svg": "image/svg+xml", "ico": "image/x-icon", "png": "image/png"}
+
+
+def ico(sizes):
+    """A real .ico file (PNG images inside, as Windows Vista+ and every browser read them): bookmarks and
+    Windows shortcuts in Edge/Chrome take the icon from /favicon.ico, and some skip a PNG served under that name."""
+    pngs = [png(n) for n in sizes]
+    head = struct.pack("<HHH", 0, 1, len(pngs))
+    offset, entries = 6 + 16 * len(pngs), b""
+    for n, data in zip(sizes, pngs):
+        entries += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+    return head + entries + b"".join(pngs)
+
+
 def build(folder=STATIC):
     """Draw every icon once at image build time (the 512 px one takes a while in pure Python)."""
     os.makedirs(folder, exist_ok=True)
@@ -125,14 +140,14 @@ def get(name):
             with open(f"{STATIC}/{name}", "rb") as fh:
                 data = fh.read()
             if data:
-                _cache[name] = (data, "image/svg+xml" if name.endswith(".svg") else "image/png")
+                _cache[name] = (data, TYPES.get(name.rsplit(".", 1)[-1], "image/png"))
         except OSError:
             pass
     if name not in _cache:
         if name == "favicon.svg":
             _cache[name] = (svg().encode(), "image/svg+xml")
         elif name == "favicon.ico":
-            _cache[name] = (png(32), "image/png")
+            _cache[name] = (ico((16, 32, 48)), "image/x-icon")
         elif name == "apple-touch-icon.png":
             _cache[name] = (png(180, full_bleed=True), "image/png")
         elif name == "icon-192.png":

@@ -482,12 +482,85 @@ def test_work_copies_are_left_alone():
     # a row from the earlier plan (made before she was a work copy) is refused when applied
     assert cleanup.read_only(rows[0], worksync.copied_ids())
     assert not cleanup.read_only({"members": [{"side": "google", "id": "people/c-greg"}]}, worksync.copied_ids())
-    # a person you already had, that a work contact was only linked to (created=0), is yours: still cleaned
+    # a person a work contact was linked to (created=0) is also left alone since 0.17.0 (Brad, Dec 14 2026:
+    # "isn't that a work e-mail read only"), with its Microsoft 365 copy
     store.x("UPDATE work_links SET created=0 WHERE work_id='W-wendy'")
     assert worksync.copied_ids() == set()
-    assert [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
+    assert worksync.read_only_ids() == {("google", "people/c-wk"), ("microsoft", "AAM-wk")}
+    assert not [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
     store.x("DELETE FROM work_links WHERE work_id='W-wendy'")
+    assert [i for i in cleanup.build_plan()["items"] if i["title"] == "Wendy Work"]
+    # not linked at all, but an email at the work account's domain: left alone too (and its linked copy)
+    real = worksync.work_domain
+    worksync.work_domain = lambda: "work.example"
+    try:
+        plan = cleanup.build_plan()
+        assert not [i for i in plan["items"] if i["title"] == "Wendy Work"], "work-domain contact offered a fix"
+        assert ["google", "people/c-wk"] in plan["ro_ids"] and ["microsoft", "AAM-wk"] in plan["ro_ids"]
+    finally:
+        worksync.work_domain = real
     store.x("DELETE FROM links WHERE ms_id='AAM-wk'")
+    # a plan from before 0.17.0 (no layout) is refused as a whole, nothing changed
+    old = dict(plan, layout=None)
+    pid = store.x("INSERT INTO cleanup_plans(created, plan) VALUES(?,?)", (0, __import__("json").dumps(old)))
+    cleanup.state["log"] = []
+    cleanup._apply(pid, {i["id"] for i in old["items"]}, None)
+    assert "older version" in cleanup.state["log"][-1], cleanup.state["log"]
+
+
+def test_one_card_per_person_says_exactly_what_changes():
+    mode("on")
+    ms("AAM-una", "Una", "Example", "Una@Example.com", "5595550142", "Gate 4\n" + BLOCK)
+    gg("people/c-una", "Una", "Example", "una@example.com", ["5595550142", "559-555-0142"], shown="Example, Una")
+    store.x("INSERT INTO links(ms_id, g_id, name) VALUES(?,?,?)", ("AAM-una", "people/c-una", "Una Example"))
+    plan = cleanup.build_plan()
+    mine = [i for i in plan["items"] if i["title"] == "Una Example" and i["kind"] in ("tidy", "address")]
+    card = [c for c in cleanup.fix_cards(plan["items"]) if c[0]["title"] == "Una Example"]
+    assert len(card) == 1 and sorted(i["id"] for i in card[0]) == sorted(i["id"] for i in mine), card
+    ids = [i["id"] for i in card[0]]
+    assert ids == sorted(ids) and ids == list(range(ids[0], ids[0] + len(ids))), ids     # one run, tidy first
+    ch = {i["members"][0]["side"]: i["changes"] for i in card[0] if i["kind"] == "tidy"}
+    g = {(x["field"], x["before"], x["after"]) for x in ch["google"]}
+    assert ("Name", "Example, Una", "Una Example") in g, g
+    assert ("Phone", "5595550142", "+1 (559) 555-0142") in g
+    assert ("Phone", "559-555-0142", "removed (same number as +1 (559) 555-0142)") in g
+    m = {(x["field"], x["before"], x["after"]) for x in ch["microsoft"]}
+    assert ("Email", "Una@Example.com", "una@example.com") in m, m
+    assert any(x["field"] == "Notes" and "your own note above it stays" in x["after"] and x["after"].count("(3 lines)")
+               for x in ch["microsoft"]), ch["microsoft"]
+    # the page's card: ticked, "make the changes" (the default) -> every item of the card
+    key = str(ids[0])
+    got = cleanup.choices_from_form(plan["plan_id"], {}.get, lambda k: [key] if k == "fix" else [])
+    assert set(got) == {i["id"] for i in card[0] if i["kind"] == "tidy" or i["default"]}, got
+    # "leave this contact alone", or unticked: nothing
+    assert not cleanup.choices_from_form(plan["plan_id"], {f"fix_{key}_do": "leave"}.get,
+                                         lambda k: [key] if k == "fix" else [])
+    assert not cleanup.choices_from_form(plan["plan_id"], {}.get, lambda k: [])
+    # "delete this contact": one delete of the whole person
+    got = cleanup.choices_from_form(plan["plan_id"], {f"fix_{key}_do": "delete_contact"}.get,
+                                    lambda k: [key] if k == "fix" else [])
+    assert got == {ids[0]: {"mode": "delete_contact"}}, got
+    # applied: the log says the exact change, not just "phone format"
+    tid = next(i for i in card[0] if i["kind"] == "tidy" and i["members"][0]["side"] == "google")
+    msg = cleanup._do_tidy(dict(tid, choice=True), "US", {})
+    assert msg.startswith("Google: ") and "phone 5595550142 → +1 (559) 555-0142" in msg, msg
+    assert [p["value"] for p in G["people/c-una"]["phoneNumbers"]] == ["+1 (559) 555-0142"]
+
+
+def test_combine_and_copy_say_what_they_make():
+    mode("on")
+    ms("AAM-ann", "Ann", "Demo", "ann@demo.example", "(559) 555-0177")
+    gg("people/c-ann1", "Ann", "Demo", "ann@demo.example", ["(559) 555-0177"])
+    gg("people/c-ann2", "Ann", "Demo", None, ["(559) 555-0190"])
+    ms("AAM-carl", "Carl", "Placeholder", "carl@placeholder.example", None)
+    plan = cleanup.build_plan()
+    ann = next(i for i in plan["items"] if i["kind"] == "combine" and i["title"] == "Ann Demo")
+    r = ann["result"]
+    assert r["sides"] == ["microsoft", "google"] and r["extra"] == {"google": 1}, r
+    assert {p["value"]: p["new_to"] for p in r["phones"]} == {"+1 (559) 555-0177": [],
+                                                              "+1 (559) 555-0190": ["microsoft"]}, r["phones"]
+    carl = next(i for i in plan["items"] if i["kind"] == "copy" and i["title"] == "Carl Placeholder")
+    assert "carl@placeholder.example" in carl["makes"], carl
 
 
 if __name__ == "__main__":

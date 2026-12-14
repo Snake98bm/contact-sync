@@ -75,6 +75,40 @@ def copied_ids():
     return out
 
 
+PUBLIC_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com",
+               "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com"}
+
+
+def work_domain():
+    """The work account's email domain (buenobev.com), or "" when unknown or a public mail service."""
+    acct = (WORK.status().get("account") or "") if WORK.configured() else ""
+    dom = acct.rsplit("@", 1)[-1].strip().lower() if "@" in acct else ""
+    return "" if dom in PUBLIC_MAIL else dom
+
+
+def read_only_ids(contacts=()):
+    """Everything the cleanup must leave alone because it comes from the read-only work account (Brad, Dec 8
+    and Dec 14 2026): the Google copies this copy made, every Google contact linked to a work contact (also one
+    that was linked rather than created), any contact with an email at the work domain, and the Microsoft 365
+    copies of all of those."""
+    out = copied_ids()
+    g_ids = set()
+    if store.q("SELECT 1 FROM sqlite_master WHERE name='work_links'"):
+        g_ids = {r["g_id"] for r in store.q("SELECT g_id FROM work_links") if r["g_id"]}
+    out |= {("google", g) for g in g_ids}
+    dom = work_domain()
+    if dom:
+        out |= {(c["side"], c["id"]) for c in contacts
+                if any(str(e).strip().lower().endswith("@" + dom) for e in c.get("emails") or [])}
+    if store.q("SELECT 1 FROM sqlite_master WHERE name='links'"):
+        for r in store.q("SELECT ms_id, g_id FROM links"):
+            if ("google", r["g_id"]) in out and r["ms_id"]:
+                out.add(("microsoft", r["ms_id"]))
+            if ("microsoft", r["ms_id"]) in out and r["g_id"]:
+                out.add(("google", r["g_id"]))
+    return out
+
+
 def _gone(cid, folder_ids):
     """True if the work contact really is gone (not found, or moved to Deleted Items)."""
     try:
