@@ -490,6 +490,61 @@ def test_work_copies_are_left_alone():
     store.x("DELETE FROM links WHERE ms_id='AAM-wk'")
 
 
+def test_one_card_per_person_says_exactly_what_changes():
+    mode("on")
+    ms("AAM-una", "Una", "Example", "Una@Example.com", "5595550142", "Gate 4\n" + BLOCK)
+    gg("people/c-una", "Una", "Example", "una@example.com", ["5595550142", "559-555-0142"], shown="Example, Una")
+    store.x("INSERT INTO links(ms_id, g_id, name) VALUES(?,?,?)", ("AAM-una", "people/c-una", "Una Example"))
+    plan = cleanup.build_plan()
+    mine = [i for i in plan["items"] if i["title"] == "Una Example" and i["kind"] in ("tidy", "address")]
+    card = [c for c in cleanup.fix_cards(plan["items"]) if c[0]["title"] == "Una Example"]
+    assert len(card) == 1 and sorted(i["id"] for i in card[0]) == sorted(i["id"] for i in mine), card
+    ids = [i["id"] for i in card[0]]
+    assert ids == sorted(ids) and ids == list(range(ids[0], ids[0] + len(ids))), ids     # one run, tidy first
+    ch = {i["members"][0]["side"]: i["changes"] for i in card[0] if i["kind"] == "tidy"}
+    g = {(x["field"], x["before"], x["after"]) for x in ch["google"]}
+    assert ("Name", "Example, Una", "Una Example") in g, g
+    assert ("Phone", "5595550142", "+1 (559) 555-0142") in g
+    assert ("Phone", "559-555-0142", "removed (same number as +1 (559) 555-0142)") in g
+    m = {(x["field"], x["before"], x["after"]) for x in ch["microsoft"]}
+    assert ("Email", "Una@Example.com", "una@example.com") in m, m
+    assert any(x["field"] == "Notes" and "your own note above it stays" in x["after"] and x["after"].count("(3 lines)")
+               for x in ch["microsoft"]), ch["microsoft"]
+    # the page's card: ticked, "make the changes" (the default) -> every item of the card
+    key = str(ids[0])
+    got = cleanup.choices_from_form(plan["plan_id"], {}.get, lambda k: [key] if k == "fix" else [])
+    assert set(got) == {i["id"] for i in card[0] if i["kind"] == "tidy" or i["default"]}, got
+    # "leave this contact alone", or unticked: nothing
+    assert not cleanup.choices_from_form(plan["plan_id"], {f"fix_{key}_do": "leave"}.get,
+                                         lambda k: [key] if k == "fix" else [])
+    assert not cleanup.choices_from_form(plan["plan_id"], {}.get, lambda k: [])
+    # "delete this contact": one delete of the whole person
+    got = cleanup.choices_from_form(plan["plan_id"], {f"fix_{key}_do": "delete_contact"}.get,
+                                    lambda k: [key] if k == "fix" else [])
+    assert got == {ids[0]: {"mode": "delete_contact"}}, got
+    # applied: the log says the exact change, not just "phone format"
+    tid = next(i for i in card[0] if i["kind"] == "tidy" and i["members"][0]["side"] == "google")
+    msg = cleanup._do_tidy(dict(tid, choice=True), "US", {})
+    assert msg.startswith("Google: ") and "phone 5595550142 → +1 (559) 555-0142" in msg, msg
+    assert [p["value"] for p in G["people/c-una"]["phoneNumbers"]] == ["+1 (559) 555-0142"]
+
+
+def test_combine_and_copy_say_what_they_make():
+    mode("on")
+    ms("AAM-ann", "Ann", "Demo", "ann@demo.example", "(559) 555-0177")
+    gg("people/c-ann1", "Ann", "Demo", "ann@demo.example", ["(559) 555-0177"])
+    gg("people/c-ann2", "Ann", "Demo", None, ["(559) 555-0190"])
+    ms("AAM-carl", "Carl", "Placeholder", "carl@placeholder.example", None)
+    plan = cleanup.build_plan()
+    ann = next(i for i in plan["items"] if i["kind"] == "combine" and i["title"] == "Ann Demo")
+    r = ann["result"]
+    assert r["sides"] == ["microsoft", "google"] and r["extra"] == {"google": 1}, r
+    assert {p["value"]: p["new_to"] for p in r["phones"]} == {"+1 (559) 555-0177": [],
+                                                              "+1 (559) 555-0190": ["microsoft"]}, r["phones"]
+    carl = next(i for i in plan["items"] if i["kind"] == "copy" and i["title"] == "Carl Placeholder")
+    assert "carl@placeholder.example" in carl["makes"], carl
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

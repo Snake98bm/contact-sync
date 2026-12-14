@@ -12,7 +12,9 @@ A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchang
 
 - A web page behind **passkey or password** sign-in, over HTTPS with the container's own certificate authority:
   sign-in for both accounts, contacts, cleanup, sync, recycle bin, backups, settings.
-- **Cleanup** (build a plan, tick what you want, apply). Nothing changes until you press Apply.
+- **Cleanup** (build a plan, tick what you want, apply). Nothing changes until you press Apply. Since 0.17 each
+  person is one card (both accounts together) listing every exact change, like `5595550142 → +1 (559) 555-0142`,
+  tagged with the account it applies to; combine and copy rows show what the result will hold.
   - **Tidy:** "Last, First" names, phone formatting, lowercase emails, notes and repeated addresses
     left behind by older sync tools. Any row can instead send that contact (both accounts) to the recycle bin.
   - **Combine** duplicates and link the copies in each account.
@@ -148,7 +150,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.16.2 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
+docker run --rm --entrypoint sh local/contact-sync:0.17.0 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.
