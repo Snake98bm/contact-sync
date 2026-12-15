@@ -343,7 +343,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"state": cleanup.state, "plan": plan})
         if path == "/sync":
             return self._send(200, web.sync_page(sync.status(), sync.recent_runs(), sync.recent_conflicts(),
-                                                 writer.mode(), qs.get("msg", [""])[0][:300], qs.get("error", [""])[0][:300]))
+                                                 writer.mode(), qs.get("msg", [""])[0][:300], qs.get("error", [""])[0][:300],
+                                                 work={"held": worksync.held_text(), "dropped": worksync.dropped()}))
         if path == "/api/sync":
             return self._json({**sync.status(), "runs": sync.recent_runs(5), "conflicts": sync.recent_conflicts(20)})
         if path == "/bin":
@@ -538,15 +539,19 @@ class Handler(BaseHTTPRequestHandler):
                 if path in ("/sync/run", "/sync/allow-deletes"):
                     threading.Thread(target=sync_job, args=("manual", path.endswith("deletes")), daemon=True).start()
                     return back("msg", "Sync run started.")
+                if path == "/sync/work-undrop":
+                    worksync.undrop(f("work_id"))
+                    return back("msg", "That work contact is copied again on the next run.")
                 if path in ("/sync/pause", "/sync/resume"):
                     sync.pause(path.endswith("resume"))
                     return back("msg", "Sync resumed." if path.endswith("resume") else "Sync paused.")
                 if path == "/sync/settings":
                     s = store.load_settings()
                     mins, maxd = int(f("sync_minutes") or 60), int(f("sync_max_deletes") or 10)
-                    if not (5 <= mins <= 1440 and 0 <= maxd <= 1000):
-                        return back("error", "Every 5–1440 minutes; held-back deletes 0–1000.")
-                    s.update(sync_minutes=mins, sync_max_deletes=maxd)
+                    maxc = int(f("sync_max_creates") or 25)
+                    if not (5 <= mins <= 1440 and 0 <= maxd <= 1000 and 0 <= maxc <= 5000):
+                        return back("error", "Every 5–1440 minutes; held-back deletes 0–1000; new contacts 0–5000.")
+                    s.update(sync_minutes=mins, sync_max_deletes=maxd, sync_max_creates=maxc)
                     store.save_settings(s)
                     return back("msg", "Saved.")
             except (writer.Refused, ValueError) as e:

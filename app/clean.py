@@ -85,6 +85,22 @@ def name_key(c):
     return n if len(n) >= 3 else ""
 
 
+def _strict_key(c):
+    """First and last word of the name, any alphabet, case and titles ignored: ("jane", "example")."""
+    n = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in fix_name(c.get("name") or "").casefold())
+    words = [w for w in n.split() if w not in TITLES]
+    return (words[0], words[-1]) if words else ()
+
+
+def same_person_name(a, b):
+    """Strict check for links the app makes on its own (start, new contacts, moved contacts, the work copy):
+    the same first and last name, in any alphabet. A contact without any name matches too. A shared phone
+    or email with only the first name in common ('Ann Smith' / 'Ann Jones' on a company's main number) is
+    not enough: such pairs are left for the Cleanup page, where you decide."""
+    ka, kb = _strict_key(a), _strict_key(b)
+    return not ka or not kb or ka == kb
+
+
 def names_match(a, b):
     """Could two contacts be the same person? Yes if either has no name, one name contains the
     other, or the first names agree (titles like Dr ignored). A shared phone or email between

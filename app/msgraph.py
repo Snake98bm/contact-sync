@@ -18,6 +18,13 @@ GRAPH = "https://graph.microsoft.com/v1.0"
 LOGIN = f"https://login.microsoftonline.com/{urllib.parse.quote(TENANT)}/oauth2/v2.0"
 
 
+# Exchange's hidden system contact folders (addresses collected from mail, cached directory entries). If the
+# service ever lists them, they are not read as part of the address book.
+HIDDEN_FOLDERS = {"recipient cache", "gal contacts", "organizational contacts", "peoplecentricconversation buddies",
+                  "{06967759-274d-40b2-a3eb-d7f9e73727d7}", "{a9e2bc46-b3a0-4243-b315-60d991004455}",
+                  "companies", "externalcontacts"}
+
+
 class Account:
     """One signed-in Microsoft 365 account. MAIN is the two-way one; WORK (optional) is a second account
     that is only ever read (Contacts.Read) and copied one way into Google (see worksync.py)."""
@@ -81,6 +88,8 @@ class Account:
 
         def walk(url, prefix):
             for f in self._paged(url):
+                if not prefix and (f.get("displayName") or "").strip().lower() in HIDDEN_FOLDERS:
+                    continue            # Outlook's own system folders: not contacts you made
                 path = f"{prefix}/{f['displayName']}" if prefix else f["displayName"]
                 found.append((f["id"], path))
                 walk(f"{GRAPH}/me/contactFolders/{f['id']}/childFolders?$top=100", path)
@@ -173,13 +182,24 @@ class DeviceLogin:
             except Exception as e:      # network trouble: keep trying until the code expires
                 log.warning("%s sign-in poll: %s", a.label, e)
                 continue
-            a._save(tok)
+            me = {}
             try:
-                me = a.get(f"{GRAPH}/me?$select=displayName,mail,userPrincipalName")
-                store.save_token(a.key, {**store.load_tokens()[a.key],
-                                         "account": me.get("mail") or me.get("userPrincipalName")})
+                me = net.request("GET", f"{GRAPH}/me?$select=id,displayName,mail,userPrincipalName",
+                                 headers={"Authorization": f"Bearer {tok['access_token']}"})
             except Exception as e:
                 log.warning("signed in, but reading the account name failed: %s", e)
+            email = me.get("mail") or me.get("userPrincipalName")
+            main = store.load_tokens().get(MAIN.key) or {}
+            if a is not MAIN and me and (me.get("id") and me.get("id") == main.get("user_id")
+                                         or (email or "").lower() == (main.get("account") or "").lower()):
+                # the work card signed in with the main account: the main mailbox would be read as the work one
+                self.state.update(status="failed", error="That is the main Microsoft 365 account. Sign in to the "
+                                  "work account here (nothing was changed).")
+                log.warning("work account sign-in refused: it is the main account")
+                return
+            a._save(tok)
+            if me:
+                store.save_token(a.key, {**store.load_tokens()[a.key], "account": email, "user_id": me.get("id")})
             self.state.update(status="done")
             log.info("%s sign-in complete", a.label)
             return

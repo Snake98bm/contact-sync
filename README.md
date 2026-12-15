@@ -39,6 +39,15 @@ A small self-hosted Docker container that keeps **Microsoft 365 (Outlook/Exchang
     3 emails and one address of a kind, Google more), so an edit on one side never deletes them.
   - A write that fails is tried again on the next run, and the run's details say what Outlook could
     not keep.
+  - Safety stops (0.18): a run does nothing on a database where "Start syncing" was never completed
+    (an empty or replaced database file would otherwise double the address book); more than 25 new
+    contacts in one run, or more than 10 deletes, wait until you allow them, and the Sync page names them.
+    A run stops when a different Microsoft or Google account is signed in than the one the links were
+    made with.
+  - Contacts are linked on their own only when the first and last names agree; two people who just share
+    a company's main number are left for the Cleanup page.
+  - Addresses go kind by kind: an edit of the work address never touches the home address the other
+    account holds. Google's second address line and PO box are copied too.
 - **Nightly backup** of both sides: raw API data (`.json.gz`, what a restore uses), photos, and a
   `.vcf` per side that any contacts app can import. Kept 30 days by default.
 - An optional API key for scripts (`/api/status`, `/api/report`, `/api/backups`, `POST /api/run`).
@@ -150,7 +159,7 @@ router (`DHCP=1`, `DHCP_HOSTNAME`); see the comment at the top of `compose.yaml`
 ## Tests
 
 ```sh
-docker run --rm --entrypoint sh local/contact-sync:0.17.0 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
+docker run --rm --entrypoint sh local/contact-sync:0.18.0 -c "for t in /tests/test_*.py; do python \$t || exit 1; done"
 ```
 
 Tests use made-up contacts only.

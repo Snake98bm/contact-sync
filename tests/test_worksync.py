@@ -30,6 +30,8 @@ def w_get(cid):
 W.get_contact = w_get
 writes_to_work = []
 f.set(sync_enabled=True)            # the work copy only runs while the sync is on
+import sync  # noqa: E402
+sync.set_meta("started", 1)          # and only for a database where "Start syncing" was done
 _orig_request = net.request
 
 
@@ -215,7 +217,7 @@ def test_too_many_deletes_are_held_back():
     for i in range(3):
         WTRASH[f"W-del{i}"] = dict(WORKC.pop(f"W-del{i}"), parentFolderId="deleteditems")
     r = wrun()
-    assert r["deleted"] == 0 and r["skipped"] == 3 and "Held back 3 deletes" in r["log"], dict(r)
+    assert r["deleted"] == 0 and r["skipped"] == 3 and "held back 3 deletes" in r["log"] and "Del0 Eted" in r["blocked"], dict(r)
     assert all(g_by(f"Del{i}") for i in range(3))
     rid = worksync.run(allow_deletes=True)
     r = store.q("SELECT * FROM work_runs WHERE id=?", (rid,))[0]

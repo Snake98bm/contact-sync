@@ -46,6 +46,25 @@ CREATE TABLE IF NOT EXISTS work_runs(
 def init():
     with store.connect() as db:
         db.executescript(SCHEMA)
+        for table, col in (("work_dropped", "fp"), ("work_dropped", "name"), ("work_runs", "blocked")):
+            if col not in {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+
+
+def dropped():
+    """Work contacts that are never copied again because their Google copy was deleted: [{work_id, name, ts}]."""
+    return store.q("SELECT work_id, name, ts FROM work_dropped ORDER BY ts DESC")
+
+
+def undrop(work_id):
+    """'Copy again': the next run copies (or links) this work contact once more."""
+    store.x("DELETE FROM work_dropped WHERE work_id=?", (work_id,))
+
+
+def held_text():
+    """The newest run's held-back message, for the Sync page (None when nothing is held)."""
+    r = (recent_runs(1) or [None])[0]
+    return (r or {}).get("blocked")
 
 
 def enabled():
@@ -159,6 +178,9 @@ def run(test=None, allow_deletes=False):
     if not sync.enabled():
         log.info("work account copy skipped: the sync is paused")
         return None
+    if not sync.started():
+        log.info("work account copy skipped: the sync was never started for this database")
+        return None
     if writer.busy.get("cleanup"):
         log.info("work account copy skipped: the cleanup is running")
         return None
@@ -175,8 +197,10 @@ def run(test=None, allow_deletes=False):
 
 
 def _same_person(c, cands, region):
+    """The same person among cands: a shared email or phone AND the same first and last name. A colleague who
+    only shares the company's main number and a first name is someone else (0.17.0 linked them as one)."""
     keys = clean.keys(c, region)
-    return next((o for o in cands if keys & clean.keys(o, region) and clean.names_match(c, o)), None)
+    return next((o for o in cands if keys & clean.keys(o, region) and clean.same_person_name(c, o)), None)
 
 
 def _run(test, allow_deletes):
@@ -188,6 +212,18 @@ def _run(test, allow_deletes):
     try:
         if writer.mode() == "off":
             raise RuntimeError("Write mode is off, so nothing can be copied.")
+        t = store.load_tokens()
+        w, m = t.get(WORK.key) or {}, t.get(msgraph.MAIN.key) or {}
+        wid = {"id": w.get("user_id"), "email": (w.get("account") or "").lower() or None}
+        mid = {"id": m.get("user_id"), "email": (m.get("account") or "").lower() or None}
+        if (wid["id"] and wid["id"] == mid["id"]) or (wid["email"] and wid["email"] == mid["email"]):
+            raise RuntimeError("The work account card is signed in with the main Microsoft 365 account. Nothing was "
+                               "changed. Sign in to the work account there.")
+        kept = sync.meta("work_account", {}) or {}
+        if not sync.same_account(kept, wid):
+            raise RuntimeError(f"The work account signed in now ({wid['email'] or 'unknown'}) is not the one its "
+                               f"contacts were copied from ({kept.get('email') or 'unknown'}). Nothing was changed.")
+        sync.set_meta("work_account", {k: kept.get(k) or wid.get(k) for k in ("id", "email")})
         items, folders = WORK.fetch_all()
         work = {w["id"]: w for w in items}
         folder_ids = {f["id"] for f in folders} | {w.get("parentFolderId") for w in items if w.get("parentFolderId")}
@@ -200,6 +236,21 @@ def _run(test, allow_deletes):
                                "stopped, nothing changed.")
         max_del = int(store.load_settings().get("sync_max_deletes", 10))
         linked_w = {lk["work_id"] for lk in all_links}
+        # a never-copy-again work contact that moved to another folder (new id): it stays never-copy-again
+        drows = store.q("SELECT work_id, fp FROM work_dropped")
+        fp_now = {wid: sync._fp(w) for wid, w in work.items()}
+        by_fp = {}
+        for wid, fp in fp_now.items():
+            by_fp.setdefault(fp, []).append(wid)
+        known = {r["work_id"] for r in drows} | {lk["work_id"] for lk in all_links}
+        for r in drows:
+            if r["work_id"] in work:
+                store.x("UPDATE work_dropped SET fp=? WHERE work_id=?", (fp_now[r["work_id"]], r["work_id"]))
+            elif r["fp"]:
+                new = next((w for w in by_fp.get(r["fp"], []) if w not in known), None)
+                if new:
+                    store.x("UPDATE work_dropped SET work_id=? WHERE work_id=?", (new, r["work_id"]))
+                    known.add(new)
         dropped = {r["work_id"] for r in store.q("SELECT work_id FROM work_dropped")}
         # work contacts not linked yet, as they look: a linked one that vanished may be here under a new id
         # (Outlook gives a contact a new id when it is moved to another folder)
@@ -208,10 +259,18 @@ def _run(test, allow_deletes):
         # the deletes this run would do: more than the limit means something is off (a folder removed, another
         # sign-in): then none is done until you allow them, as in the two-way sync
         gone = {lk["work_id"] for lk in all_links if lk["created"] and lk["work_id"] not in work}
-        hold_deletes = len(gone) > max_del and not allow_deletes
+        # the page's button allows only the deletes it showed by name (0.17.0: it lifted the limit for all)
+        ok = set(sync.meta("work_held_deletes", [])) if allow_deletes else set()
+        hold_deletes = len(gone) > max_del and not gone <= ok
+        blocked = None
         if hold_deletes:
-            lines.append(f"Held back {len(gone)} deletes in Google (more than {max_del} in one run): nothing was "
-                         "deleted. Sync page → “Run now, allow deletes” if they are right.")
+            sync.set_meta("work_held_deletes", sorted(gone))
+            blocked = (f"The work account copy held back {len(gone)} deletes in Google (more than {max_del} in one "
+                       f"run): {sync._names([lk['name'] for lk in all_links if lk['work_id'] in gone])}, gone from "
+                       "the work account. Nothing was deleted. Allow them if that's right.")
+            lines.append(blocked)
+        else:
+            sync.set_meta("work_held_deletes", None)
 
         # 1) linked contacts
         for lk in all_links:
@@ -223,13 +282,18 @@ def _run(test, allow_deletes):
                 g = gdata.get(lk["g_id"]) or sync.really_gone("google", lk["g_id"], frozenset())
                 if g is None:                                  # you deleted the Google copy: leave it deleted
                     store.x("DELETE FROM work_links WHERE work_id=?", (lk["work_id"],))
-                    store.x("INSERT OR IGNORE INTO work_dropped(work_id, ts) VALUES(?,?)", (lk["work_id"], time.time()))
+                    store.x("INSERT OR IGNORE INTO work_dropped(work_id, ts, name, fp) VALUES(?,?,?,?)",
+                            (lk["work_id"], time.time(), name, sync._fp(w) if w else None))
                     c["unlinked"] += 1
                     lines.append(f"Unlinked “{name}”: deleted in Google, not copied again")
                     continue
                 if w is None:                                  # gone from the work account, or moved?
                     old = json.loads(lk["base"] or "{}")
-                    moved = _same_person(dict(old, name=model.display_name(old) or name), [dict(v, id=k) for k, v in unlinked.items()], region) if old else None
+                    cands = [dict(v, id=k) for k, v in unlinked.items()]
+                    # exactly what it was (also one without email or phone), else the same person by email/phone
+                    moved = next((x for x in cands if model.editable(x) == old), None) if old else None
+                    moved = moved or (_same_person(dict(old, name=model.display_name(old) or name), cands, region)
+                                      if old else None)
                     if moved:                                  # same person under a new id: keep the link
                         w = work[moved["id"]]
                         store.x("DELETE FROM work_links WHERE work_id=?", (lk["work_id"],))
@@ -330,8 +394,9 @@ def _run(test, allow_deletes):
         store.x("UPDATE work_runs SET error=? WHERE id=?", (str(e)[:500], rid))
     finally:
         store.x("UPDATE work_runs SET finished=?, linked=?, created=?, updated=?, linked_new=?, unlinked=?, "
-                "deleted=?, skipped=?, log=? WHERE id=?",
+                "deleted=?, skipped=?, log=?, blocked=? WHERE id=?",
                 (time.time(), store.q("SELECT COUNT(*) AS n FROM work_links")[0]["n"], c["created"], c["updated"],
-                 c["linked_new"], c["unlinked"], c["deleted"], c["skipped"], json.dumps(lines[:300]), rid))
+                 c["linked_new"], c["unlinked"], c["deleted"], c["skipped"], json.dumps(lines[:300]),
+                 locals().get("blocked"), rid))
         store.x("DELETE FROM work_runs WHERE started < ?", (time.time() - 30 * 86400,))
     return rid

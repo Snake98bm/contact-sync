@@ -32,6 +32,21 @@ def addr_line(a):
     return ", ".join(_clean(a.get(k)) for k in ADDR_KEYS if _clean(a.get(k)))
 
 
+def _graph_birthday(v):
+    """Outlook keeps a birthday as a moment in time: midnight where the mailbox is, in UTC. East of Greenwich
+    that is the evening before ('1990-05-01' typed in Berlin is '1990-04-30T22:00:00Z'), so the date is taken
+    from the nearest midnight. The app writes 11:59 UTC, which stays on its own date."""
+    v = v or ""
+    if len(v) < 13 or v[10] != "T":
+        return v[:10]
+    import datetime as dt
+    try:
+        moment = dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return v[:10]
+    return (moment + dt.timedelta(hours=12)).strftime("%Y-%m-%d")
+
+
 def from_graph(c):
     phones = [{"value": p, "type": "work"} for p in c.get("businessPhones") or []]
     phones += [{"value": p, "type": "home"} for p in c.get("homePhones") or []]
@@ -57,10 +72,18 @@ def from_graph(c):
         "emails": [e["address"].strip() for e in c.get("emailAddresses") or [] if (e.get("address") or "").strip()],
         "phones": [p for p in phones if _clean(p["value"])],
         "addresses": [addr_line(a) for a in addr], "addr": addr,
-        "birthday": (c.get("birthday") or "")[:10],
+        "birthday": _graph_birthday(c.get("birthday")),
         "notes": (c.get("personalNotes") or "").strip(), "groups": groups,
         "updated": c.get("lastModifiedDateTime") or "",
     }
+
+
+def _po_box(v):
+    v = (v or "").strip()
+    if not v:
+        return ""
+    low = v.lower().replace(".", "").replace(" ", "")
+    return v if low.startswith("pobox") else "PO Box " + v
 
 
 def from_people(p, group_names):
@@ -86,7 +109,11 @@ def from_people(p, group_names):
     addr = []
     for a in p.get("addresses") or []:
         typ = (a.get("type") or "other").lower()
-        item = {"type": typ if typ in GRAPH_ADDR else "other", "street": (a.get("streetAddress") or "").strip(),
+        # the second address line and the PO box are part of the street (0.17.0 never read them, and the
+        # Outlook copy lost the apartment number)
+        street = "\n".join(x for x in ((a.get("streetAddress") or "").strip(), (a.get("extendedAddress") or "").strip(),
+                                       _po_box(a.get("poBox"))) if x)
+        item = {"type": typ if typ in GRAPH_ADDR else "other", "street": street,
                 "city": _clean(a.get("city")), "region": _clean(a.get("region")),
                 "postal": _clean(a.get("postalCode")), "country": _clean(a.get("country"))}
         if not addr_line(item) and _clean(a.get("formattedValue")):
@@ -174,6 +201,23 @@ def _digits(s):
     return "".join(ch for ch in s or "" if ch.isdigit())[-10:]
 
 
+def _phone_slots(phones):
+    """Outlook's phone slots for a list of phones, as to_graph fills them: (mobile, home, business)."""
+    mobile, home, business = [], [], []
+    for p in phones or []:
+        t = (p.get("type") or "").lower()
+        (mobile if t == "mobile" else home if t == "home" else business).append(p)
+    return mobile[:1], home[:2], (mobile[1:] + business)[:2]
+
+
+def outlook_fit(field, items):
+    """The entries of an email or phone list that Outlook has room for (the rest is left out on a write)."""
+    if field == "emails":
+        return list(items or [])[:3]
+    m, h, b = _phone_slots(items)
+    return m + h + b
+
+
 def to_graph(rec, base=None):
     """Graph body for a create (base None) or an update merged onto the current contact.
     Returns (body, warnings): Outlook holds at most 3 emails, one mobile, 2 home and 2 business
@@ -194,6 +238,8 @@ def to_graph(rec, base=None):
     if len(home) > 2 or len(business) > 2:
         warn.append("Outlook keeps 2 home and 2 business phones; extra numbers left out")
     person = _clean(f"{rec.get('given') or ''} {rec.get('middle') or ''} {rec.get('family') or ''}")
+    if base and any(_clean(base.get(k)) for k in ("title", "generation")):
+        person = _clean(f"{base.get('title') or ''} {person} {base.get('generation') or ''}") if person else person
     body = {
         "givenName": rec.get("given") or None, "middleName": rec.get("middle") or None,
         "surname": rec.get("family") or None,
@@ -215,8 +261,13 @@ def to_graph(rec, base=None):
         seen.add(kind)
         body[kind] = {"street": a.get("street", ""), "city": a.get("city", ""), "state": a.get("region", ""),
                       "postalCode": a.get("postal", ""), "countryOrRegion": a.get("country", "")}
-    if not person and not rec.get("company") and _clean(base.get("displayName")):
-        del body["displayName"]              # only a display name, no name parts and no company: it is the name, keep it
+    same_parts = all(_clean(rec.get(k1)) == _clean(base.get(k2)) for k1, k2 in
+                     (("given", "givenName"), ("middle", "middleName"), ("family", "surname")))
+    company_only = not person and _clean(base.get("displayName")).lower() == _clean(rec.get("company")).lower()
+    if base and same_parts and _clean(base.get("displayName")) and not company_only:
+        # the name parts did not change: keep the display name the owner chose ('Mom', 'Dr. Sam Example Jr.')
+        # rather than rebuild it on every write (0.17.0 did, and blanked it for a company with a display name)
+        del body["displayName"]
     for kind in GRAPH_ADDR.values():         # blank fields clear an address that was removed
         body.setdefault(kind, {"street": "", "city": "", "state": "", "postalCode": "", "countryOrRegion": ""})
     b = rec.get("birthday") or ""
@@ -257,6 +308,8 @@ def to_people(rec, base=None):
         # Keep Google's own label (e.g. "Cottage") when the new type is just Outlook's coarse
         # kind for the same sort of number (mobile / home / work).
         coarse_same = new_t in ("mobile", "home", "work") and _bucket(old_t) == new_t
+        # Outlook has one mobile slot: a second mobile number comes back from it as 'work'. Same number: keep it
+        coarse_same = coarse_same or (old_t == "mobile" and new_t == "work")
         if old_t != new_t and not (item.get("type") and coarse_same):
             item["type"] = new_t
         phones.append(item)
@@ -285,13 +338,25 @@ def to_people(rec, base=None):
         pick = picks.get(n)
         item = dict(old_addr[pick]) if pick is not None else {}
         item.pop("formattedValue", None)          # Google rebuilds it from the parts
+        street = a.get("street", "") or ""
+        if pick is not None and first(old_addr[pick].get("streetAddress")) != first(street):
+            # another address of that kind took its place: only its label is kept (0.17.0 kept the old
+            # apartment line, PO box and country code under the new street)
+            item = {k: v for k, v in item.items() if k in ("type", "metadata")}
+        for k in ("extendedAddress", "poBox"):    # these are written as lines of the street (see from_people)
+            if (item.get(k) or "").strip() and (item[k].strip().lower() in street.lower()):
+                item.pop(k)
         item.update({"type": item.get("type") or t, "streetAddress": a.get("street", ""), "city": a.get("city", ""),
                      "region": a.get("region", ""), "postalCode": a.get("postal", ""), "country": a.get("country", "")})
         addresses.append(item)
     body = {
         "names": [nm] if any(nm.get(k) for k in ("givenName", "middleName", "familyName", "honorificPrefix",
                                                  "honorificSuffix")) else [],
-        "emailAddresses": [dict(old_emails.get(e.lower(), {}), value=e) for e in rec.get("emails") or []],
+        # each address once (Google can mix the person's own profile entries into a contact: never write them
+        # back as extra copies)
+        "emailAddresses": [dict(old_emails.get(e.lower(), {}), value=e)
+                           for n, e in enumerate(rec.get("emails") or [])
+                           if e.strip().lower() not in [x.strip().lower() for x in (rec.get("emails") or [])[:n]]],
         "phoneNumbers": phones,
         # the record knows one company; Google can hold more, and those stay as they are
         "organizations": ([org] if (org.get("name") or org.get("title") or org.get("department")) else [])
