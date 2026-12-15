@@ -653,9 +653,9 @@ def _apply(plan_id, selected, backup_runner):
     selected = _choices(selected)
     region = store.load_settings().get("default_region", "US")
     ok = failed = skipped = 0
-    ro = worksync.read_only_ids()                    # read-only work contacts: never changed, even from an old plan
     writer.busy["cleanup"] = True                    # sync runs skip while this is set
     try:
+        ro = worksync.read_only_ids()                # read-only work contacts: never changed, even from an old plan
         if writer.mode() != "on":
             raise writer.Refused("Write mode must be “on” (Settings) to clean up real contacts.")
         plan_row = store.q("SELECT plan FROM cleanup_plans WHERE id=?", (plan_id,))
@@ -715,11 +715,13 @@ def _apply(plan_id, selected, backup_runner):
         _say(f"Stopped: {e}")
         failed += 1
     finally:
-        store.x("UPDATE cleanup_plans SET applied=?, result=? WHERE id=?",
-                (time.time(), json.dumps({"ok": ok, "failed": failed, "skipped": skipped, "log": state["log"][-500:]}),
-                 plan_id))
-        state.update(running=False, step="")
-        writer.busy["cleanup"] = False
+        try:
+            store.x("UPDATE cleanup_plans SET applied=?, result=? WHERE id=?",
+                    (time.time(), json.dumps({"ok": ok, "failed": failed, "skipped": skipped,
+                                              "log": state["log"][-500:]}), plan_id))
+        finally:                    # always, whatever the database does (a full disk left 0.17.0 looking busy)
+            state.update(running=False, step="")
+            writer.busy["cleanup"] = False
 
 
 def _fresh(m):

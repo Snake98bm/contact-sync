@@ -1044,7 +1044,8 @@ def _short(v):
     return v if len(v) <= 80 else v[:77] + "…"
 
 
-def sync_page(st, runs, conflicts, write_mode, msg="", error=""):
+def sync_page(st, runs, conflicts, write_mode, msg="", error="", work=None):
+    work = work or {}
     b = ["<h1>Sync</h1>"]
     if msg:
         b.append(f'<div class="banner">{esc(msg)}</div>')
@@ -1071,9 +1072,11 @@ value is kept in the conflict list below.</li>
              + (f' · last run {when(last["started"])}' if last else "") + "</p>")
     if st["running"]:
         b.append(f'<div class="banner">{esc(st["step"])}…</div>')
-    if last and last.get("blocked"):
-        b.append(f'<div class="banner err">{esc(last["blocked"])}<form method="post" action="/sync/allow-deletes" '
-                 'style="margin-top:8px"><button>Allow these deletes and run now</button></form></div>')
+    held = [x for x in ((last or {}).get("blocked"), work.get("held")) if x]
+    if held:
+        b.append('<div class="banner err">' + "".join(f"<p>{esc(x)}</p>" for x in held)
+                 + '<form method="post" action="/sync/allow-deletes" style="margin-top:8px"><button>Allow exactly '
+                 'these and run now</button></form><p class="small">Anything not listed here is held again.</p></div>')
     if last and last.get("error"):
         b.append(f'<div class="banner err">Last run: {esc(last["error"])}</div>')
     dis = " disabled" if st["running"] else ""
@@ -1095,6 +1098,14 @@ value is kept in the conflict list below.</li>
                     f"<td class='num'>{r['skipped'] or 0}</td><td>{detail}</td></tr>")
     b.append(_section("runs", "Recent runs", "", rows,
                       ["When", "Why", "Result", "Copied", "Updated", "Deleted", "Conflicts", "Skipped", "Details"]))
+    drows = [f"<tr><td class='num'>{when(d['ts'])}</td><td>{esc(d['name'] or '(no name)')}</td><td>"
+             f"<form method='post' action='/sync/work-undrop' class='inline'><input type='hidden' name='work_id' "
+             f"value='{esc(d['work_id'])}'><button class='ghost'>Copy again</button></form></td></tr>"
+             for d in work.get("dropped") or []]
+    if drows:
+        b.append(_section("work-dropped", "Work contacts not copied again", "You deleted their Google copy, so the "
+                          "work account copy leaves them out. “Copy again” brings one back on the next run.",
+                          drows, ["Since", "Contact", ""]))
     rows = [f"<tr><td class='num'>{when(cf['ts'])}</td><td>{esc(cf['name'])}</td>"
             f"<td>{esc(FIELD_LABEL.get(cf['field'], cf['field']))}</td>"
             f"<td>{pill(*SIDE[cf['kept_side']])} {esc(_short(cf['kept_value']))}</td>"
@@ -1109,6 +1120,10 @@ value is kept in the conflict list below.</li>
 <label>Hold back deletes when more than this many happen in one run</label>
 <input type="number" name="sync_max_deletes" min="0" max="1000" value="{st['max_deletes']}">
 <div class="hint">A safety stop: a big batch of deletes waits for you to allow it here.</div>
+<label>Hold back new contacts when more than this many would be copied in one run</label>
+<input type="number" name="sync_max_creates" min="0" max="5000" value="{st.get('max_creates', 25)}">
+<div class="hint">A safety stop too: a lost or replaced database would otherwise copy and double the whole address
+book.</div>
 <p><button>Save</button></p></form>""")
     return page("Sync", "/sync", "".join(b), refresh=False)
 

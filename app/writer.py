@@ -120,6 +120,15 @@ def _writable(*sides):
         raise Refused(f"{SIDE_NAME[ro[0]]} is only read here (one-way sync): nothing is changed there.")
 
 
+_before = threading.local()       # during a write's notice: {(side, id): raw before the write}
+last_created = {}                 # id -> the create's own answer, for when the read after it fails
+
+
+def before_write(side, cid):
+    """The raw copy a contact had just before the write being reported to the listener (or None)."""
+    return (getattr(_before, "map", None) or {}).get((side, cid))
+
+
 def _notify(removed=(), upserted=()):
     if listener:
         try:
@@ -230,13 +239,21 @@ def _partial(done, side, e):
                    "check the contact and try again.")
 
 
-def update(members, rec, action="edit", note=""):
-    """Write an edited record to every copy of a person (one per side). Returns warnings."""
+def update(members, rec, action="edit", note="", expect=None):
+    """Write an edited record to every copy of a person (one per side). Returns warnings.
+    expect: {side: last-modified stamp} the caller read; refused when the contact changed since (the sync
+    would otherwise write over an edit made while it ran)."""
     _one_per_side(members)
     _writable(*[m["side"] for m in members])
     with _hold(members):
         fresh = [(m, *_fresh(m)) for m in members]
+        for m, raw, c in fresh:
+            if expect and m["side"] in expect:
+                now = raw.get("lastModifiedDateTime", "") if m["side"] == "microsoft" else c["updated"]
+                if now != expect[m["side"]]:
+                    raise Refused(f"it changed in {SIDE_NAME[m['side']]} while this ran; it is synced next time")
         _check(model.display_name(rec), *[c["name"] for _, _, c in fresh])
+        _before.map = {(m["side"], m["id"]): raw for m, raw, _ in fresh}
         batch, warnings, done, upserted = uuid.uuid4().hex, [], [], []
         for m, raw, c in fresh:
             vid = _version(m["side"], m["id"], c["name"], action, before=raw, note=note, batch=batch)
@@ -254,7 +271,10 @@ def update(members, rec, action="edit", note=""):
             upserted.append((m["side"], after))
             warnings += [f"{SIDE_NAME[m['side']]}: {w}" for w in warn]
             log.info("%s %s on %s", action, c["name"], m["side"])
-        _notify(upserted=upserted)
+        try:
+            _notify(upserted=upserted)
+        finally:
+            _before.map = None
         return warnings
 
 
@@ -271,6 +291,9 @@ def create(rec, sides=("microsoft", "google"), action="create", note=""):
                 except Exception as e:
                     raise _partial(list(ids), side, e) from None
                 ids[side] = _id_of(side, after)
+                if len(last_created) > 100:
+                    last_created.clear()
+                last_created[ids[side]] = after
                 upserted.append((side, after))
                 _version(side, ids[side], model.display_name(rec), action, after=after, note=note, batch=batch)
                 warnings += warn
@@ -308,11 +331,16 @@ def delete(members, also_saved=None, note=""):
                 vid = _version(m["side"], m["id"], c["name"], "delete", before=raw, note=(note + " " if note else "") + f"recycle bin #{bin_id}",
                                batch=batch)
                 try:
-                    with net.writes_allowed():
-                        if m["side"] == "microsoft":
-                            msgraph.delete_contact(m["id"])
-                        else:
-                            google.delete_person(m["id"])
+                    try:
+                        with net.writes_allowed():
+                            if m["side"] == "microsoft":
+                                msgraph.delete_contact(m["id"])
+                            else:
+                                google.delete_person(m["id"])
+                    except net.HttpError as e:
+                        if e.status not in (404, 410):
+                            raise
+                        log.info("%s was already gone on %s (an earlier try went through)", c["name"], m["side"])
                 except Exception as e:
                     _failed_delete(bin_id, vid, m, removed, note, e)
                     raise _partial(done, m["side"], e) from None
@@ -324,6 +352,19 @@ def delete(members, also_saved=None, note=""):
         return bin_id
 
 
+def bin_only(name, ms_raws, g_raws, photos=None, note=""):
+    """A recycle-bin row for a contact that is already gone from both accounts (deleted in both between two
+    sync runs), from the last copies the sync kept, so it can still be restored."""
+    ms_raws = [r for r in ms_raws or [] if r]
+    g_raws = [r for r in g_raws or [] if r]
+    if not ms_raws and not g_raws:
+        return None
+    photos = photos or {}
+    return store.x("INSERT INTO bin(ts, name, ms_raw, g_raw, ms_photo, g_photo) VALUES(?,?,?,?,?,?)",
+                   (time.time(), name or "(no name)", json.dumps(ms_raws), json.dumps(g_raws),
+                    photos.get("microsoft"), photos.get("google")))
+
+
 def _failed_delete(bin_id, vid, m, removed, note, e):
     """A delete stopped part-way. The recycle-bin row is written before anything is removed, so a copy
     always exists first. If nothing was deleted after all, the row goes away again: it must not offer to
@@ -333,8 +374,22 @@ def _failed_delete(bin_id, vid, m, removed, note, e):
     # the sync tries a failed delete again on every run: keep only the newest failed try
     store.x("DELETE FROM versions WHERE side=? AND cid=? AND action='delete' AND id<? AND after IS NULL "
             "AND note LIKE '%delete FAILED: %'", (m["side"], m["id"], vid))
-    if not removed:
-        store.x("DELETE FROM bin WHERE id=?", (bin_id,))
+    if removed:
+        return
+    # Nothing was deleted, as far as the answers say. But a delete can go through with its answer lost:
+    # only drop the bin row (so it doesn't offer to restore a contact that is there) when a read shows the
+    # contact is still there; else it holds the only copy.
+    try:
+        _fresh(m)
+    except net.HttpError as e2:
+        if e2.status in (404, 410):
+            return
+        log.warning("couldn't check whether %s %s is still there: %s", m["side"], m["id"], e2)
+        return
+    except Exception as e2:
+        log.warning("couldn't check whether %s %s is still there: %s", m["side"], m["id"], e2)
+        return
+    store.x("DELETE FROM bin WHERE id=?", (bin_id,))
 
 
 def restore_bin(bin_id):
@@ -356,13 +411,27 @@ def restore_bin(bin_id):
             ids = {}
         rec = _best_rec(saved["microsoft"], saved["google"])
         warnings, upserted, batch = [], [], uuid.uuid4().hex
+        sides = [s for s in ("microsoft", "google") if s not in net.READ_ONLY_SIDES]
+        for s in ("microsoft", "google"):
+            if s not in sides:
+                warnings.append(f"{SIDE_NAME[s]} is only read here (one-way sync), so only "
+                                f"{SIDE_NAME[OTHER_SIDE[s]]} was restored")
         try:
-            for side in ("microsoft", "google"):
+            for side in sides:
                 if ids.get(side):
                     continue                                   # done by an earlier, half-finished try
                 try:
                     if saved[side]:
                         after, warn = _send(side, None, raw=saved[side][0])
+                        if len(saved[side]) > 1:
+                            # the person had several copies on this side: one copy comes back, with what
+                            # only the others held added to it (0.17.0 brought back the first copy only)
+                            first = _rec_of(side, after)
+                            more = combine([first] + [_rec_of(side, r) for r in saved[side][1:]])
+                            if more != first:
+                                after, w2 = _send(side, _id_of(side, after), rec=more, base=after)
+                                warn = list(warn) + list(w2)
+                            warn = list(warn) + [f"{len(saved[side])} saved copies were combined into one"]
                     else:
                         after, warn = _send(side, None, rec=rec)
                 except Exception as e:
@@ -390,6 +459,30 @@ def restore_bin(bin_id):
                     log.warning("couldn't re-read the restored copies: %s", e)
             _notify(upserted=upserted)
         return ids, warnings
+
+
+OTHER_SIDE = {"microsoft": "google", "google": "microsoft"}
+
+
+def _rec_of(side, raw):
+    return model.editable(model.from_graph(raw) if side == "microsoft" else model.from_people(raw, {}))
+
+
+def combine(recs):
+    """One record from several copies of a person: the first one's values, empty fields filled from the
+    others, and list entries (emails, phones, addresses) only the others had added at the end."""
+    out = dict(recs[0])
+    for r in recs[1:]:
+        for f in model.EDIT_FIELDS:
+            if f in ("emails", "phones", "addr"):
+                key = (lambda x: x.strip().lower()) if f == "emails" else \
+                      (lambda x: model._digits(x.get("value"))) if f == "phones" else \
+                      (lambda x: model.addr_line(x).lower())
+                have = {key(x) for x in out.get(f) or []}
+                out[f] = list(out.get(f) or []) + [x for x in r.get(f) or [] if key(x) not in have]
+            elif not out.get(f) and r.get(f):
+                out[f] = r[f]
+    return out
 
 
 def _best_rec(ms_raws, g_raws):

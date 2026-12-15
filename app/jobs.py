@@ -78,11 +78,12 @@ class Runner:
         self.report = report
 
     def _run(self, trigger):
-        rid = store.x("INSERT INTO runs(started, trigger) VALUES(?, ?)", (time.time(), trigger))
-        settings = store.load_settings()
+        rid = None
         raw_ms = raw_g = None
         contacts, notes, names = [], [], {}
         try:
+            rid = store.x("INSERT INTO runs(started, trigger) VALUES(?, ?)", (time.time(), trigger))
+            settings = store.load_settings()
             if msgraph.status()["state"] == "ok":
                 self._step("Reading Microsoft 365 contacts")
                 items, folders = msgraph.fetch_all()
@@ -123,7 +124,11 @@ class Runner:
         except Exception as e:
             log.exception("run failed")
             self.progress["error"] = str(e)[:400]
-            store.x("UPDATE runs SET finished=?, error=? WHERE id=?", (time.time(), str(e)[:400], rid))
+            try:
+                if rid:
+                    store.x("UPDATE runs SET finished=?, error=? WHERE id=?", (time.time(), str(e)[:400], rid))
+            except Exception:
+                log.exception("couldn't record the failed run")
         finally:
             self.progress.update(running=False, step="")
 
