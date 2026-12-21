@@ -347,6 +347,48 @@ def test_row23_another_account_signed_in_changes_nothing():
     run()
 
 
+def test_hold_alert_goes_to_ntfy_once_a_day_and_stops_when_cleared():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import alert
+    got = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append((dict(self.headers), self.rfile.read(int(self.headers["Content-Length"])).decode()))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    alert.NTFY_URL, alert.APP_URL = f"http://127.0.0.1:{srv.server_port}/topic", "https://cs.example"
+    try:
+        settings(sync_max_creates=1)
+        for i in range(2):
+            ms_put(f"AAM-alert{i}", {"givenName": f"Alert{i}", "surname": "Person", "displayName": f"Alert{i} Person",
+                                     "emailAddresses": [{"address": f"alert{i}@example.com"}]})
+        run()
+        alert.after_run()
+        assert len(got) == 1, got
+        hdrs, body = got[0]
+        assert "on hold" in hdrs["Title"] and hdrs["Click"] == "https://cs.example/sync", hdrs
+        assert "2 new contacts waiting" in body and "Alert0" not in body, body     # counts only, no names
+        alert.after_run()                          # same hold, same day: no repeat
+        assert len(got) == 1
+        alert.after_run(now=sync.meta("hold_alerted") + alert.REPEAT + 1)
+        assert len(got) == 2                       # a day later: reminded
+        sync.run("test", allow_deletes=True)
+        alert.after_run()
+        assert sync.meta("hold_alerted") is None and len(got) == 2
+        assert alert.send("t", "x") is None and len(got) == 3      # the Sync page's test button
+    finally:
+        alert.NTFY_URL = alert.APP_URL = ""
+        settings(sync_max_creates=25)
+        srv.shutdown()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -12,6 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import addr
+import alert
 import auth
 import backup
 import google
@@ -61,7 +62,12 @@ def sync_job(trigger, allow_deletes=False, test=None):
             worksync.run(test=test, allow_deletes=allow_deletes)
         except Exception:
             log.exception("work account copy failed")
-        return sync.run(trigger, allow_deletes)
+        rid = sync.run(trigger, allow_deletes)
+        try:
+            alert.after_run()
+        except Exception:
+            log.exception("hold alert failed")
+        return rid
     finally:
         _job.release()
 
@@ -345,7 +351,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/sync":
             return self._send(200, web.sync_page(sync.status(), sync.recent_runs(), sync.recent_conflicts(),
                                                  writer.mode(), qs.get("msg", [""])[0][:300], qs.get("error", [""])[0][:300],
-                                                 work={"held": worksync.held_text(), "dropped": worksync.dropped()}))
+                                                 work={"held": worksync.held_text(), "dropped": worksync.dropped()},
+                                                 alerts=alert.on()))
         if path == "/api/sync":
             return self._json({**sync.status(), "runs": sync.recent_runs(5), "conflicts": sync.recent_conflicts(20)})
         if path == "/bin":
@@ -543,6 +550,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/sync/work-undrop":
                     worksync.undrop(f("work_id"))
                     return back("msg", "That work contact is copied again on the next run.")
+                if path == "/sync/test-alert":
+                    why = alert.send("contact-sync: test alert", "Phone alerts work. You'll get one like this "
+                                     "when the sync holds contacts back.", tags="white_check_mark", priority="default")
+                    return back("error", f"Test alert not sent: {why}") if why else back("msg", "Test alert sent.")
                 if path in ("/sync/pause", "/sync/resume"):
                     sync.pause(path.endswith("resume"))
                     return back("msg", "Sync resumed." if path.endswith("resume") else "Sync paused.")

@@ -222,6 +222,23 @@ def test_favicon_is_a_real_ico_and_pages_link_it():
     assert '/favicon.ico?v=' in h and '/favicon.svg?v=' in h and '/apple-touch-icon.png?v=' in h
 
 
+def test_show_card_marks_what_goes_in_red_and_what_comes_in_green():
+    # Dec 21: Karl Richards' Google copy had one P.O. Box twice; the card must show which line goes
+    box = {"street": "P.O. Box 3945", "city": "Visalia", "region": "CA", "postal": "93278", "type": "work"}
+    g = {"side": "google", "id": "people/k", "name": "Karl Richards", "phones": [{"value": "5597328662", "type": "work"}],
+         "emails": [], "addr": [box, dict(box)], "groups": [], "notes": ""}
+    people = {("google", "people/k"): {"key": "pk", "members": [g]}}
+    item = {"members": [{"side": "google", "id": "people/k"}]}
+    marks = {"google": [{"field": "Address", "before": "P.O. Box 3945, Visalia, CA, 93278",
+                         "after": "removed (the same address is listed twice)"},
+                        {"field": "Phone", "before": "5597328662", "after": "+1 (559) 732-8662"}]}
+    out = web._card(item, people, marks)
+    assert out.count("<s>P.O. Box 3945") == 1, out             # only one of the two copies is marked
+    assert "fdecec" in out and "e8f6ec" in out and "+1 (559) 732-8662" in out, out
+    assert "goes" in out                                         # the legend
+    assert "fdecec" not in web._card(item, people)              # no changes, no marks
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
