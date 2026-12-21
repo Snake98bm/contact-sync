@@ -191,10 +191,15 @@ def changes(c, rec, region="US"):
             add("Email", e, low)
         seen.add(low)
     # addresses listed twice
-    left = {model.addr_line(a).lower() for a in rec.get("addr") or []}
+    # (counted, so an exact copy of an address that stays still shows as removed)
+    left = {}
+    for a in rec.get("addr") or []:
+        left[model.addr_line(a).lower()] = left.get(model.addr_line(a).lower(), 0) + 1
     for a in old.get("addr") or []:
         line = model.addr_line(a)
-        if line.lower() not in left:
+        if left.get(line.lower(), 0) > 0:
+            left[line.lower()] -= 1
+        else:
             add("Address", line, "removed (the same address is listed twice)")
     if (old.get("notes") or "") != (rec.get("notes") or ""):
         own, block = clean.split_import_block(old.get("notes") or "")

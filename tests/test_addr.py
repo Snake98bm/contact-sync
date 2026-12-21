@@ -327,8 +327,23 @@ def test_only_street_type_missing_is_confident_and_keeps_suite():
     assert not addr.only_type_added("1001 Demaree", "1001 N Demaree Rd")      # a direction added: still review
 
 
+def test_exact_repeat_shows_as_a_change():
+    # Two identical P.O. Box lines (Karl Richards, Dec 21): the card must not say "0 changes"
+    import cleanup
+    box = A("P.O. Box 3945", "Visalia", "CA", "93278", typ="work")
+    home = A("2526 W Border Links Dr", "Visalia", "CA", "93291", typ="home")
+    c = {"side": "google", "id": "people/c2", "name": "K R", "shown_as": "", "given": "K", "middle": "",
+         "family": "R", "company": "", "title": "", "emails": [], "phones": [], "addr": [dict(box), dict(box), home],
+         "addresses": [], "birthday": "", "notes": "", "groups": [], "updated": ""}
+    rec, reasons, _ = cleanup.tidy(c)
+    assert len(rec["addr"]) == 2 and "remove repeated address" in reasons, (rec, reasons)
+    chs = cleanup.changes(c, rec)
+    assert [x["field"] for x in chs] == ["Address"] and "listed twice" in chs[0]["after"], chs
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
