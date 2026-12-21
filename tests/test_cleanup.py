@@ -514,7 +514,7 @@ def test_one_card_per_person_says_exactly_what_changes():
     gg("people/c-una", "Una", "Example", "una@example.com", ["5595550142", "559-555-0142"], shown="Example, Una")
     store.x("INSERT INTO links(ms_id, g_id, name) VALUES(?,?,?)", ("AAM-una", "people/c-una", "Una Example"))
     plan = cleanup.build_plan()
-    mine = [i for i in plan["items"] if i["title"] == "Una Example" and i["kind"] in ("tidy", "address")]
+    mine = [i for i in plan["items"] if i["title"] == "Una Example" and i["kind"] in ("tidy", "address", "match")]
     card = [c for c in cleanup.fix_cards(plan["items"]) if c[0]["title"] == "Una Example"]
     assert len(card) == 1 and sorted(i["id"] for i in card[0]) == sorted(i["id"] for i in mine), card
     ids = [i["id"] for i in card[0]]
@@ -531,7 +531,7 @@ def test_one_card_per_person_says_exactly_what_changes():
     # the page's card: ticked, "make the changes" (the default) -> every item of the card
     key = str(ids[0])
     got = cleanup.choices_from_form(plan["plan_id"], {}.get, lambda k: [key] if k == "fix" else [])
-    assert set(got) == {i["id"] for i in card[0] if i["kind"] == "tidy" or i["default"]}, got
+    assert set(got) == {i["id"] for i in card[0] if i["kind"] in ("tidy", "match") or i["default"]}, got
     # "leave this contact alone", or unticked: nothing
     assert not cleanup.choices_from_form(plan["plan_id"], {f"fix_{key}_do": "leave"}.get,
                                          lambda k: [key] if k == "fix" else [])
@@ -561,6 +561,40 @@ def test_combine_and_copy_say_what_they_make():
                                                               "+1 (559) 555-0190": ["microsoft"]}, r["phones"]
     carl = next(i for i in plan["items"] if i["kind"] == "copy" and i["title"] == "Carl Placeholder")
     assert "carl@placeholder.example" in carl["makes"], carl
+
+
+def test_linked_copies_that_differ_get_what_the_other_has():
+    # Karl Richards (Dec 21 2026): work fax only in Google, P.O. Box twice in Google; Fred Gray: the
+    # repeated P.O. Box had its street line twice ("P.O. Box 3453 / P.O. Box 3453"): the clean one stays
+    mode("on")
+    box = {"type": "work", "streetAddress": "P.O. Box 3945", "city": "Visalia", "region": "CA", "postalCode": "93278"}
+    ms_put("AAM-karl", {"givenName": "Karl", "surname": "Richards", "displayName": "Karl Richards",
+                        "businessPhones": ["+1 (559) 732-8662"], "homePhones": ["+1 (559) 786-0959"],
+                        "businessAddress": {"street": "P.O. Box 3945", "city": "Visalia", "state": "CA", "postalCode": "93278"}})
+    g_put("people/c-karl", {"names": [{"givenName": "Karl", "familyName": "Richards"}],
+                            "phoneNumbers": [{"value": "+1 (559) 786-0959", "type": "home"},
+                                             {"value": "+1 (559) 732-8662", "type": "work"},
+                                             {"value": "+1 (559) 627-0162", "type": "workFax"}],
+                            "addresses": [dict(box), dict(box, streetAddress="P.O. Box 3945\nP.O. Box 3945")],
+                            "biographies": [{"value": "Wife Carolyn", "contentType": "TEXT_PLAIN"}]})
+    store.x("INSERT INTO links(ms_id, g_id, name) VALUES(?,?,?)", ("AAM-karl", "people/c-karl", "Karl Richards"))
+    plan = cleanup.build_plan()
+    card = next(c for c in cleanup.fix_cards(plan["items"]) if c[0]["title"] == "Karl Richards")
+    tid = next(i for i in card if i["kind"] == "tidy" and i["members"][0]["side"] == "google")
+    gone = [x for x in tid["changes"] if x["field"] == "Address"]
+    assert len(gone) == 1 and gone[0]["before"].startswith("P.O. Box 3945 P.O. Box 3945"), gone
+    match = next(i for i in card if i["kind"] == "match")
+    to_ms = {x["after"] for x in match["adds"]["microsoft"]}
+    assert any("627-0162" in a for a in to_ms) and any("Wife Carolyn" in a for a in to_ms), match["adds"]
+    assert not match["adds"]["google"] and not match["noroom"], match
+    for i in card:                                    # applied in plan order, like the page does
+        {"tidy": cleanup._do_tidy, "address": cleanup._do_address, "match": cleanup._do_match}[i["kind"]](
+            dict(i, choice=True), "US", {})
+    assert any("627-0162" in p for p in MS["AAM-karl"]["businessPhones"]), MS["AAM-karl"]
+    assert "Wife Carolyn" in (MS["AAM-karl"].get("personalNotes") or "")
+    assert len(G["people/c-karl"]["addresses"]) == 1 and "\n" not in G["people/c-karl"]["addresses"][0]["streetAddress"]
+    # once they match, the next plan has nothing more to add
+    assert not [i for i in cleanup.build_plan()["items"] if i["kind"] == "match" and i["title"] == "Karl Richards"]
 
 
 if __name__ == "__main__":

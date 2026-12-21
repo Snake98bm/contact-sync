@@ -35,7 +35,7 @@ import writer
 
 log = logging.getLogger("cleanup")
 LABEL = {"microsoft": "Microsoft 365", "google": "Google"}
-ORDER = ("tidy", "address", "combine", "shared", "copy", "label", "category")
+ORDER = ("tidy", "address", "match", "combine", "shared", "copy", "label", "category")
 PLAN_LAYOUT = 2           # 2 = 0.17.0: one card per person, work contacts by link and domain left out
 PAUSE = 0.2               # between items, per worker (net.py also paces each service and slows on 429)
 
@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS shared_ok(kind TEXT, value TEXT, people TEXT, ts REAL
 def _people_key(names):
     return " | ".join(sorted({(n or "").strip().lower() for n in names}))
 
-WHAT = {"tidy": "Tidying", "address": "Fixing the address of", "combine": "Combining", "shared": "Shared number/email:",
+WHAT = {"tidy": "Tidying", "address": "Fixing the address of", "match": "Making both copies match:", "combine": "Combining", "shared": "Shared number/email:",
         "copy": "Copying", "label": "Google label", "category": "Outlook category"}
 state = {"running": False, "step": "", "done": 0, "total": 0, "log": [], "plan_id": None,
          "building": False, "build_step": "", "build_error": ""}
@@ -65,6 +65,14 @@ def init():
 
 def _unescape(s):
     return " ".join(html.unescape(s or "").split())
+
+
+def _addr_quality(a):
+    """Which of two copies of one address to keep: more parts filled in (ZIP, state...), then one whose street
+    doesn't repeat a line ("P.O. Box 3453 / P.O. Box 3453", Fred Gray Dec 21), then the longer spelling."""
+    lines = [" ".join(x.split()).lower() for x in (a.get("street") or "").splitlines() if x.strip()]
+    filled = sum(1 for k in ("street", "city", "region", "postal", "country") if (a.get(k) or "").strip())
+    return filled, len(lines) == len(set(lines)), len(model.addr_line(a))
 
 
 def tidy(c, region="US"):
@@ -89,7 +97,7 @@ def tidy(c, region="US"):
             continue
         repeats += 1
         typ = same.get("type") if (same.get("type") or "other") != "other" else (a.get("type") or same.get("type"))
-        if len(model.addr_line(a)) > len(model.addr_line(same)):
+        if _addr_quality(a) > _addr_quality(same):
             same.update(a)
         same["type"] = typ
     if repeats:
@@ -215,12 +223,74 @@ def change_text(chs):
                      else f"{x['field'].lower()}: {x['after']}" for x in chs)
 
 
+MATCH_FIELDS = (("company", "Company"), ("title", "Job title"), ("birthday", "Birthday"), ("notes", "Notes"))
+
+
+def match_adds(ms_rec, g_rec, region="US"):
+    """What each copy of one linked person lacks that the other copy has (add only, nothing is removed):
+    ({"microsoft": [change], "google": [change]}, [what won't fit in Outlook]). A change is
+    {"field", "before": "", "after": "add ...", "key", "value"}: key/value say what to add on apply.
+    The sync copies a field only when it changes, so copies that differed when they were linked stay
+    different until this evens them out (Brad, Dec 21 2026: Karl Richards' work fax only in Google)."""
+    recs = {"microsoft": ms_rec, "google": g_rec}
+    out, noroom = {"microsoft": [], "google": []}, []
+    for to in ("microsoft", "google"):
+        mine, theirs = recs[to], recs[sync.OTHER[to]]
+        add = lambda field, after, key, value: out[to].append(
+            {"field": field, "before": "", "after": after, "key": key, "value": value})
+        have = {_pkey(p["value"], region) for p in mine.get("phones") or []}
+        new = [p for p in theirs.get("phones") or [] if _pkey(p["value"], region) not in have]
+        if new and to == "microsoft":
+            fit = model.outlook_fit("phones", list(mine.get("phones") or []) + new)
+            noroom += [f"phone {p['value']}" for p in new if not any(p is x for x in fit)]
+            new = [p for p in new if any(p is x for x in fit)]
+        for p in new:
+            add("Phone", f"add {p['value']}" + (f" ({p.get('type')})" if p.get("type") else ""), "phones", p)
+        have = {e.strip().lower() for e in mine.get("emails") or []}
+        new = [e for e in theirs.get("emails") or [] if e.strip().lower() not in have]
+        if new and to == "microsoft":
+            room = max(0, 3 - len(mine.get("emails") or []))
+            noroom += [f"email {e}" for e in new[room:]]
+            new = new[:room]
+        for e in new:
+            add("Email", f"add {e}", "emails", e)
+        key = lambda a: _street_key(a) or model.addr_line(a).lower()
+        have = {key(a) for a in mine.get("addr") or []}
+        kinds = {model.GRAPH_ADDR.get(a.get("type"), "otherAddress") for a in mine.get("addr") or []}
+        for a in theirs.get("addr") or []:
+            if key(a) in have:
+                continue
+            if to == "microsoft":
+                kind = model.GRAPH_ADDR.get(a.get("type"), "otherAddress")
+                if kind in kinds:
+                    noroom.append(f"{a.get('type') or 'other'} address {model.addr_line(a)}")
+                    continue
+                kinds.add(kind)
+            have.add(key(a))
+            add("Address", f"add {model.addr_line(a)}" + (f" ({a.get('type')})" if a.get("type") else ""), "addr", a)
+        for k, label in MATCH_FIELDS:
+            if not (mine.get(k) or "").strip() and (theirs.get(k) or "").strip():
+                v = theirs[k]
+                add(label, "add " + (v if len(v) <= 80 else v[:80] + "…"), k, v)
+    return out, noroom
+
+
+def _with_adds(rec, adds):
+    rec = dict(rec)
+    for x in adds:
+        if x["key"] in ("phones", "emails", "addr"):
+            rec[x["key"]] = list(rec.get(x["key"]) or []) + [x["value"]]
+        elif not (rec.get(x["key"]) or "").strip():
+            rec[x["key"]] = x["value"]
+    return rec
+
+
 def fix_cards(items):
     """Tidy and address items grouped into one card per person (both accounts together), in plan order.
     An item from an older plan (no "pkey") is a card of its own."""
     cards, at = [], {}
     for i in items:
-        if i["kind"] not in ("tidy", "address"):
+        if i["kind"] not in ("tidy", "address", "match"):
             continue
         k = i.get("pkey") or f"item{i['id']}"
         if k not in at:
@@ -482,6 +552,19 @@ def build_plan(progress=None):
                 before=a, after=row["after"],
                 person=[{"side": c["side"], "id": c["id"], "name": c["name"]} for c in p["members"]])
 
+    # match: linked copies that differ (after tidying): each gets what only the other has, nothing removed
+    for ms_id, g_id in sync.link_pairs():
+        a, b = by_id.get(("microsoft", ms_id)), by_id.get(("google", g_id))
+        if not a or not b:
+            continue                         # a read-only work contact, or gone
+        adds, noroom = match_adds(tidy(a, region)[0], tidy(b, region)[0], region)
+        if not (adds["microsoft"] or adds["google"]):
+            continue
+        p = person_of.get(("google", g_id)) or person_of.get(("microsoft", ms_id))
+        detail = "; ".join(f"{LABEL[s]} gets " + ", ".join(x["after"][4:] for x in adds[s]) for s in sync.SIDES if adds[s])
+        add("match", (p and p["name"]) or b["name"] or a["name"] or "(no name)", detail, [a, b], True,
+            pkey=pkey(b), person=whole(b), adds=adds, noroom=noroom)
+
     # labels
     groups = {name: rn for rn, name in names.items()}
     if "Imported on 9/6" in groups:
@@ -498,7 +581,7 @@ def build_plan(progress=None):
                 "category “Cal-Com”", [], True, group=groups["Cal-Com"], category="Cal-Com")
     items = [i for i in items if not i.get("noop")]
     # tidy + address of one person sit together (one card on the page); tidy before address for each
-    section = lambda k: ORDER.index("tidy" if k == "address" else k)
+    section = lambda k: ORDER.index("tidy" if k in ("address", "match") else k)
     for n, i in enumerate(sorted(items, key=lambda i: (section(i["kind"]), (i["title"] or "").lower(),
                                                        i.get("pkey") or "", ORDER.index(i["kind"]))), 1):
         i["id"] = n
@@ -543,7 +626,7 @@ def choices_from_form(plan_id, f, form_all):
             continue
         for i in card:
             n = i["id"]
-            if i["kind"] == "tidy":
+            if i["kind"] in ("tidy", "match"):
                 out[n] = True
                 continue
             a_do = f(f"addr_{n}_do") or ("fix" if i["default"] else "keep")
@@ -691,7 +774,7 @@ def _apply(plan_id, selected, backup_runner):
             try:
                 if read_only(i, ro):
                     raise writer.Refused("copied from the work account, which is read only")
-                result = {"tidy": _do_tidy, "address": _do_address, "combine": _do_combine, "shared": _do_shared, "copy": _do_copy,
+                result = {"tidy": _do_tidy, "address": _do_address, "match": _do_match, "combine": _do_combine, "shared": _do_shared, "copy": _do_copy,
                           "label": _do_label, "category": _do_category}[i["kind"]](i, region, names)
                 if result:
                     _say(f"✓ {i['title']}: {result}")
@@ -771,6 +854,31 @@ def _do_tidy(item, region, _names):
         return ""
     warns = writer.update([m], rec, action="cleanup", note="cleanup: " + "; ".join(reasons))
     return _noted(f"{LABEL[m['side']]}: " + (change_text(changes(c, rec, region)) or "; ".join(reasons)), warns)
+
+
+def _do_match(item, region, _names):
+    """Add to each linked copy what only the other one has, read fresh (after this person's tidy and address
+    fixes ran). Nothing is removed."""
+    if isinstance(item.get("choice"), dict) and item["choice"].get("mode") == "delete_contact":
+        return _delete_person(item)
+    got = {}
+    for m in item["members"]:
+        raw, c = _fresh(m)
+        got[m["side"]] = (m, c)
+    if set(got) != {"microsoft", "google"}:
+        return ""
+    adds, noroom = match_adds(model.editable(got["microsoft"][1]), model.editable(got["google"][1]), region)
+    done, warns = [], []
+    for side in sync.SIDES:
+        if not adds[side]:
+            continue
+        m, c = got[side]
+        warns += writer.update([m], _with_adds(model.editable(c), adds[side]), action="cleanup",
+                               note="cleanup: copied over what only the other account had")
+        done.append(f"{LABEL[side]}: " + "; ".join(x["after"] for x in adds[side]))
+    if noroom:
+        warns.append("no room in Outlook for " + ", ".join(noroom))
+    return _noted(" · ".join(done), warns)
 
 
 def _do_combine(item, region, _names):

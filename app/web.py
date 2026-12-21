@@ -1153,7 +1153,8 @@ KIND_TITLE = {
                "them (it's removed from both their Microsoft and Google copies; their other numbers stay). "
                "“Combine” merges them into one contact like the section above."),
     "fix": ("Fix contacts", "One card per person, with both accounts together. Each line is the exact change; "
-            "the tags say which account's copy gets it (both, when the two copies hold the same thing). Nothing "
+            "the tags say which account's copy gets it (both, when the two copies hold the same thing). Linked copies "
+            "that differ get what only the other one has (“add …”); nothing is taken away for that. Nothing "
             "changes until you press Apply."),
     "copy": ("Copy contacts that are only in one account", "Created in the other account and linked for sync."),
     "label": ("Remove a Google label", "Only the label goes; its contacts keep everything else."),
@@ -1327,6 +1328,9 @@ def _card_marks(card):
     for i in card:
         if i["kind"] == "tidy" and i.get("changes"):
             marks.setdefault(i["members"][0]["side"], []).extend(i["changes"])
+        elif i["kind"] == "match":
+            for side, chs in (i.get("adds") or {}).items():
+                marks.setdefault(side, []).extend(chs)
         elif i["kind"] == "address":
             b, a = _addr_text(i.get("before") or {}), _addr_text(i.get("after") or {})
             if b and a and b != a:
@@ -1347,6 +1351,10 @@ def _fix_card(card, people):
                 chs = [{"field": "Tidy", "before": "", "after": i.get("detail") or ""}]
             for x in chs:
                 lines.setdefault((x["field"], x["before"], x["after"]), set()).add(i["members"][0]["side"])
+        elif i["kind"] == "match":
+            for side, chs in (i.get("adds") or {}).items():
+                for x in chs:
+                    lines.setdefault((x["field"], "", x["after"]), set()).add(side)
     order = ("Name", "Company", "Job title", "Phone", "Email", "Address", "Notes")
     rows = [_change_row(f, b, a, sides) for (f, b, a), sides in
             sorted(lines.items(), key=lambda x: order.index(x[0][0]) if x[0][0] in order else len(order))]
@@ -1355,6 +1363,9 @@ def _fix_card(card, people):
             row, review = _addr_change(i)
             rows.append(row)
             any_review |= review
+        elif i["kind"] == "match" and i.get("noroom"):
+            rows.append(_change_row("Not copied", "", "no room in Outlook for " + ", ".join(i["noroom"]),
+                                    {"microsoft"}))
     sides = {m["side"] for i in card for m in (i.get("person") or i["members"])}
     ticked = any(i["default"] for i in card)
     n = len(rows)
