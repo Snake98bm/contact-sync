@@ -308,7 +308,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, web.dashboard(msgraph.status(), google.status(), runner.progress,
                                                  runner.report, last, next_backup_text(), bool(auth.API_KEY),
                                                  work=msgraph.WORK.status(),
-                                                 work_run=(worksync.recent_runs(1) or [None])[0]))
+                                                 work_run=(worksync.recent_runs(1) or [None])[0],
+                                                 hold=sync.on_hold()))
         if path == "/report":
             return self._send(200, web.report_page(runner.report))
         if path == "/contacts":

@@ -58,9 +58,17 @@ def test_row15_many_new_contacts_at_once_wait_until_allowed_by_name():
                                "emailAddresses": [{"address": f"new{i}@example.com"}]})
     r = run()
     assert r["created"] == 0 and "New0 Person" in (r["blocked"] or ""), dict(r)
+    # the Dashboard says so, with a link to the Sync page (Dec 21: a hold sat unseen for 5 days)
+    import web
+    hold = sync.on_hold()
+    assert hold and hold["creates"] == 3 and hold["since"], hold
+    html = web.dashboard({"state": "ok"}, {"state": "ok"}, {"running": False, "step": ""}, None, None, "-", False,
+                         hold=hold)
+    assert "Sync is on hold" in html and "3 new contacts" in html and 'href="/sync"' in html, html
     sync.run("test", allow_deletes=True)
     r = f.last_run()
     assert r["created"] == 3 and not r["blocked"], dict(r)
+    assert sync.on_hold() is None
     settings(sync_max_creates=25)
 
 
