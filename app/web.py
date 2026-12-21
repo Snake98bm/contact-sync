@@ -237,7 +237,7 @@ def _account_card(title, st, start_url, setup_hint):
     return "".join(out)
 
 
-def dashboard(ms, gg, job, report, last_run, next_backup, api_on, work=None, work_run=None):
+def dashboard(ms, gg, job, report, last_run, next_backup, api_on, work=None, work_run=None, hold=None):
     b = ['<div class="bar" style="justify-content:space-between"><div><h1>Dashboard</h1>'
          f'<p class="sub">Next backup: <b>{esc(next_backup)}</b></p></div>']
     can = ms["state"] == "ok" or gg["state"] == "ok"
@@ -248,6 +248,15 @@ def dashboard(ms, gg, job, report, last_run, next_backup, api_on, work=None, wor
         b.append(f'<div class="banner" id="prog">{esc(job["step"])}…</div>')
     if job.get("error"):
         b.append(f'<div class="banner err">Last run failed: {esc(job["error"])}</div>')
+    if hold:
+        parts = [x for x in (
+            _plural(hold["creates"], "new contact") + " waiting to be copied" if hold["creates"] else "",
+            _plural(hold["deletes"], "delete") + " waiting" if hold["deletes"] else "",
+            _plural(hold["work_deletes"], "work-copy delete") + " waiting" if hold["work_deletes"] else "") if x]
+        b.append('<div class="banner err"><b>Sync is on hold:</b> ' + esc(", ".join(parts))
+                 + (f" (held since {when(hold['since'])})" if hold.get("since") else "")
+                 + '. Nothing of this kind is done until you allow it. '
+                 '<a href="/sync">Review and allow it on the Sync page</a></div>')
     if net.ONE_WAY:
         b.append('<div class="banner">One-way sync: Microsoft 365 contacts are copied to Google and kept up to '
                  'date there. Microsoft 365 is only read: nothing is ever changed in it.</div>')

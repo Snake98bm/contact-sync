@@ -854,6 +854,21 @@ def status():
             "linked": store.q("SELECT COUNT(*) AS n FROM links")[0]["n"], "started": started(), "last": last}
 
 
+def on_hold():
+    """What the sync is holding back until it is allowed on the Sync page (for the Dashboard), or None:
+    {"creates": n, "deletes": n, "work_deletes": n, "since": start of the first run in a row that held}."""
+    n = lambda key: len(meta(key, []) or [])
+    held = {"creates": n("held_creates"), "deletes": n("held_deletes"), "work_deletes": n("work_held_deletes")}
+    if not any(held.values()):
+        return None
+    since = None
+    for r in store.q("SELECT started, blocked FROM sync_runs ORDER BY id DESC LIMIT 2000"):
+        if not r["blocked"]:
+            break
+        since = r["started"]
+    return dict(held, since=since)
+
+
 def recent_runs(n=20):
     return store.q("SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (n,))
 
