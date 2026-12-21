@@ -1053,7 +1053,7 @@ def _short(v):
     return v if len(v) <= 80 else v[:77] + "…"
 
 
-def sync_page(st, runs, conflicts, write_mode, msg="", error="", work=None):
+def sync_page(st, runs, conflicts, write_mode, msg="", error="", work=None, alerts=None):
     work = work or {}
     b = ["<h1>Sync</h1>"]
     if msg:
@@ -1095,6 +1095,11 @@ value is kept in the conflict list below.</li>
                 if st["enabled"] else
                 f'<form method="post" action="/sync/resume" class="inline"><button class="ghost">Resume</button></form>')
              + "</div>")
+    if alerts is not None:
+        b.append('<p class="small muted">Phone alerts (ntfy) when the sync holds contacts back: '
+                 + ('<b>on</b> <form method="post" action="/sync/test-alert" class="inline">'
+                    '<button class="ghost">Send test alert</button></form>' if alerts else
+                    'off (set NTFY_URL in the stack\'s environment to turn them on)') + '</p>')
     rows = []
     for r in runs:
         lines = json.loads(r.get("log") or "[]")
@@ -1148,7 +1153,8 @@ KIND_TITLE = {
                "them (it's removed from both their Microsoft and Google copies; their other numbers stay). "
                "“Combine” merges them into one contact like the section above."),
     "fix": ("Fix contacts", "One card per person, with both accounts together. Each line is the exact change; "
-            "the tags say which account's copy gets it (both, when the two copies hold the same thing). Nothing "
+            "the tags say which account's copy gets it (both, when the two copies hold the same thing). Linked copies "
+            "that differ get what only the other one has (“add …”); nothing is taken away for that. Nothing "
             "changes until you press Apply."),
     "copy": ("Copy contacts that are only in one account", "Created in the other account and linked for sync."),
     "label": ("Remove a Google label", "Only the label goes; its contacts keep everything else."),
@@ -1203,30 +1209,63 @@ f.addEventListener('change',save);f.addEventListener('input',save);
 REVIEW_PILL = ' <span class="pill p-warn rv">Review</span>'    # reads "Reviewed" once ticked (CSS)
 
 
-def _card(i, people):
+_NORM = lambda v: re.sub(r"[^a-z0-9]", "", (v or "").lower())
+_DEL = "background:#fdecec;color:#a61b1b"
+_ADD = "background:#e8f6ec;color:#17692f"
+
+
+def _card(i, people, marks=None):
     """'Show card': everything each copy of this person holds (from the latest copy of both accounts),
-    plus a link to their Contacts page. people: {(side, id): person from the report}."""
+    plus a link to their Contacts page. people: {(side, id): person from the report}.
+    marks: {side: [{"field", "before", "after"}]}, the changes this card makes: what goes is shown in red,
+    struck through, and what it becomes or what is added in green."""
     p = next((people[(m["side"], m["id"])] for m in (i.get("person") or []) + (i.get("members") or [])
               if (m["side"], m["id"]) in people), None)
     if not p:
         return ""
     cols = []
     for c in sorted(p["members"], key=lambda c: c["side"] != "microsoft"):
-        rows = [("Name", c.get("name")), ("Company", " · ".join(x for x in (c.get("company"), c.get("title")) if x))]
+        # (label, shown, field of a change, the value a change names as "before")
+        rows = [("Name", c.get("name"), "Name", c.get("name")),
+                ("Company", " · ".join(x for x in (c.get("company"), c.get("title")) if x), "Company", c.get("company"))]
         val = lambda x: x if isinstance(x, str) else f"{x.get('value', '')} ({x.get('type') or ''})"
-        rows += [("Phone", val(x)) for x in c.get("phones") or []]
-        rows += [("Email", val(e)) for e in c.get("emails") or []]
-        rows += [(f"Address ({(a.get('type') or '').title()})",
-                  ", ".join(x for x in ((a.get("street") or "").replace("\n", " / "), a.get("city"), a.get("region"),
-                                        a.get("postal"), a.get("country")) if x) or "(empty)")
+        raw = lambda x: x if isinstance(x, str) else x.get("value", "")
+        rows += [("Phone", val(x), "Phone", raw(x)) for x in c.get("phones") or []]
+        rows += [("Email", val(e), "Email", raw(e)) for e in c.get("emails") or []]
+        rows += [(f"Address ({(a.get('type') or '').title()})", _addr_text(a) or "(empty)", "Address", _addr_text(a))
                  for a in c.get("addr") or []]
-        rows += [("Birthday", c.get("birthday")), ("Labels", ", ".join(c.get("groups") or [])),
-                 ("Notes", (c.get("notes") or "")[:300] + ("…" if len(c.get("notes") or "") > 300 else ""))]
+        rows += [("Birthday", c.get("birthday"), "", ""), ("Labels", ", ".join(c.get("groups") or []), "", ""),
+                 ("Notes", (c.get("notes") or "")[:300] + ("…" if len(c.get("notes") or "") > 300 else ""), "Notes", "")]
+        todo = [dict(x) for x in (marks or {}).get(c["side"], [])]
+        html_rows = []
+        for k, v, field, before in rows:
+            if not (k and v):
+                continue
+            m = next((x for x in todo if x["field"] == field and x["before"] and _NORM(x["before"]) == _NORM(before)), None)
+            if m is None and field == "Notes":
+                m = next((x for x in todo if x["field"] == "Notes"), None)
+            cell = esc(v)
+            style = ""
+            if m is not None:
+                todo.remove(m)
+                if m["after"].startswith(("removed", "remove")) or not m["before"]:
+                    style = _DEL
+                    cell = (f"<s>{esc(v)}</s>" if m["before"] else esc(v)) + f" <b>← {esc(m['after'])}</b>"
+                else:
+                    cell = (f"<s style='{_DEL};padding:0 3px'>{esc(v)}</s> → "
+                            f"<b style='{_ADD};padding:0 3px'>{esc(m['after'])}</b>")
+            html_rows.append(f"<tr><td class='muted' style='padding-right:8px'>{esc(k)}</td>"
+                             f"<td style='white-space:pre-wrap;{style}'>{cell}</td></tr>")
+        for x in todo:                       # added (a phone moved out of the company box, ...)
+            if not x["before"]:
+                html_rows.append(f"<tr><td class='muted' style='padding-right:8px'>{esc(x['field'])}</td>"
+                                 f"<td style='{_ADD}'><b>+ {esc(x['after'])}</b></td></tr>")
         cols.append(f"<div style='flex:1;min-width:220px'>{pill(*SIDE[c['side']])}<table class='small'>"
-                    + "".join(f"<tr><td class='muted' style='padding-right:8px'>{esc(k)}</td>"
-                              f"<td style='white-space:pre-wrap'>{esc(v)}</td></tr>" for k, v in rows if k and v)
-                    + "</table></div>")
-    return (f"<details class='small card-more'><summary>Show card</summary><div class='bar' style='align-items:"
+                    + "".join(html_rows) + "</table></div>")
+    legend = ("<p class='small' style='margin:2px 0'><span style='{0};padding:0 4px'><s>red</s></span> goes, "
+              "<span style='{1};padding:0 4px'><b>green</b></span> is what it becomes or is added</p>"
+              .format(_DEL, _ADD)) if any((marks or {}).values()) else ""
+    return (f"<details class='small card-more'><summary>Show card</summary>{legend}<div class='bar' style='align-items:"
             f"flex-start;gap:16px;margin:6px 0'>{''.join(cols)}</div><a href='/contacts/{p['key']}' target='_blank'>"
             "Open on the Contacts page ↗</a> <span class='muted'>(from the latest copy of both accounts)</span>"
             "</details>")
@@ -1283,6 +1322,23 @@ def _addr_change(i):
                        {m["side"] for m in i["members"]}, extra=extra), review
 
 
+def _card_marks(card):
+    """The changes of one person's card, per account, for the red/green marks of 'Show card'."""
+    marks = {}
+    for i in card:
+        if i["kind"] == "tidy" and i.get("changes"):
+            marks.setdefault(i["members"][0]["side"], []).extend(i["changes"])
+        elif i["kind"] == "match":
+            for side, chs in (i.get("adds") or {}).items():
+                marks.setdefault(side, []).extend(chs)
+        elif i["kind"] == "address":
+            b, a = _addr_text(i.get("before") or {}), _addr_text(i.get("after") or {})
+            if b and a and b != a:
+                for m in i["members"]:
+                    marks.setdefault(m["side"], []).append({"field": "Address", "before": b, "after": a})
+    return marks
+
+
 def _fix_card(card, people):
     """One person: every tidy change (both accounts, merged when the same) and every address fix."""
     k = card[0]["id"]
@@ -1295,6 +1351,10 @@ def _fix_card(card, people):
                 chs = [{"field": "Tidy", "before": "", "after": i.get("detail") or ""}]
             for x in chs:
                 lines.setdefault((x["field"], x["before"], x["after"]), set()).add(i["members"][0]["side"])
+        elif i["kind"] == "match":
+            for side, chs in (i.get("adds") or {}).items():
+                for x in chs:
+                    lines.setdefault((x["field"], "", x["after"]), set()).add(side)
     order = ("Name", "Company", "Job title", "Phone", "Email", "Address", "Notes")
     rows = [_change_row(f, b, a, sides) for (f, b, a), sides in
             sorted(lines.items(), key=lambda x: order.index(x[0][0]) if x[0][0] in order else len(order))]
@@ -1303,6 +1363,9 @@ def _fix_card(card, people):
             row, review = _addr_change(i)
             rows.append(row)
             any_review |= review
+        elif i["kind"] == "match" and i.get("noroom"):
+            rows.append(_change_row("Not copied", "", "no room in Outlook for " + ", ".join(i["noroom"]),
+                                    {"microsoft"}))
     sides = {m["side"] for i in card for m in (i.get("person") or i["members"])}
     ticked = any(i["default"] for i in card)
     n = len(rows)
@@ -1316,7 +1379,7 @@ def _fix_card(card, people):
             f"{' checked' if ticked else ''}><b style='font-size:16px'>{esc(card[0]['title'])}</b>{_sides(sides)}"
             + (" <span class='pill p-warn'>Check this</span>" if any_review else "") + "</div>"
             f"<table class='small chg'>{''.join(rows)}</table><div class='small rm'>{do}</div>"
-            + _card(card[0], people) + "</div>")
+            + _card(card[0], people, _card_marks(card)) + "</div>")
 
 
 def _plural(n, word):
