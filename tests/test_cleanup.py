@@ -526,7 +526,7 @@ def test_one_card_per_person_says_exactly_what_changes():
     assert ("Phone", "559-555-0142", "removed (same number as +1 (559) 555-0142)") in g
     m = {(x["field"], x["before"], x["after"]) for x in ch["microsoft"]}
     assert ("Email", "Una@Example.com", "una@example.com") in m, m
-    assert any(x["field"] == "Notes" and "your own note above it stays" in x["after"] and x["after"].count("(3 lines)")
+    assert any(x["field"] == "Notes" and "your own notes stay" in x["after"] and x["after"].count("(3 lines)")
                for x in ch["microsoft"]), ch["microsoft"]
     # the page's card: ticked, "make the changes" (the default) -> every item of the card
     key = str(ids[0])

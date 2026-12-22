@@ -213,7 +213,7 @@ def changes(c, rec, region="US"):
         own, block = clean.split_import_block(old.get("notes") or "")
         n = len([x for x in block.splitlines() if x.strip()])
         add("Notes", "", f"remove the “Contact Imported” block ({n} line{'s' if n != 1 else ''})"
-            + ("; your own note above it stays" if own else ""))
+            + ("; your own notes stay" if own else ""))
     return out
 
 
@@ -428,7 +428,9 @@ def build_plan(progress=None):
     in_combine = set()
     for p in rep["duplicates"]:
         keys = {clean.name_key(c) for c in p["members"]} - {""}
-        same = len(keys) <= 1
+        # ticked in advance only when every pair has the same first and last name (any alphabet)
+        same = len(keys) <= 1 and all(clean.same_person_name(a, b) for i, a in enumerate(p["members"])
+                                      for b in p["members"][i + 1:])
         add("combine", p["name"] or "(no name)",
             f"{p['ms']} in Microsoft 365, {p['google']} in Google → one in each"
             + ("" if same else ". Names differ: check they are really the same"),
@@ -485,7 +487,8 @@ def build_plan(progress=None):
     # tidy: every contact that needs a fix. Tidy runs first; combine and copy re-read afterwards.
     def whole(c):                     # every copy of this person (both accounts), for "delete this contact"
         p = person_of.get((c["side"], c["id"]))
-        return [{"side": x["side"], "id": x["id"], "name": x["name"]} for x in (p["members"] if p else [c])]
+        return [{"side": x["side"], "id": x["id"], "name": x["name"]}
+                for x in (p["members"] if p else [c]) if _same_for_delete(c, x)]
     def pkey(c):
         p = person_of.get((c["side"], c["id"]))
         return p["key"] if p else f"{c['side']}:{c['id']}"
@@ -823,9 +826,30 @@ def _noted(text, warns):
     return text + (". Note: " + "; ".join(warns) if text and warns else "")
 
 
+def _linked_ids(m):
+    col, other = ("ms_id", "g_id") if m["side"] == "microsoft" else ("g_id", "ms_id")
+    return {lk["oid"] for lk in store.q(f"SELECT {other} AS oid FROM links WHERE {col}=?", (m["id"],)) if lk["oid"]}
+
+
+def _same_for_delete(c, x):
+    """Does contact x belong to the same person as c, for "delete this contact (every copy)"? The loose
+    grouping of the report (shared phone or email and the first name) is not enough: Ann Smith and
+    Ann Jones on one office number are two people. Only c itself, its sync-linked copy, or a contact with
+    the same first and last name (any alphabet) counts."""
+    if x["side"] == c["side"] and x["id"] == c["id"]:
+        return True
+    if x["side"] != c["side"] and x["id"] in _linked_ids(c):
+        return True
+    ka, kb = clean._strict_key(c), clean._strict_key(x)
+    return bool(ka) and ka == kb
+
+
 def _delete_person(item):
     """The whole person (every copy, both accounts) to the recycle bin; restorable from there."""
-    alive, who = [], list(item.get("person") or item["members"])
+    own = item["members"][0]
+    # plans built before 0.18.3 listed the loose group: check every entry again
+    who = [m for m in (item.get("person") or item["members"]) if _same_for_delete(own, m)] or [own]
+    alive = []
     for m in list(who):        # a row from an older plan lists one copy: add its linked copy in the other account
         col, other = ("ms_id", "g_id") if m["side"] == "microsoft" else ("g_id", "ms_id")
         for lk in store.q(f"SELECT {other} AS oid FROM links WHERE {col}=?", (m["id"],)):
