@@ -64,8 +64,13 @@ def init():
 
 # ---------- record transforms ----------
 
+_CODE = re.compile(r"&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);", re.I)
+
+
 def _unescape(s):
-    return " ".join(html.unescape(s or "").split())
+    """Web-page codes left by an older tool (“&amp;”) back to characters. Only complete codes with their “;”:
+    “Print&copy Shop” is a name, not a code."""
+    return " ".join(_CODE.sub(lambda m: html.unescape(m.group(0)), s or "").split())
 
 
 def _addr_quality(a):
@@ -351,8 +356,10 @@ def combine_recs(recs, region="US"):
             if e.lower() not in [x.lower() for x in emails]:
                 emails.append(e)
         for p in r.get("phones") or []:
-            key = clean.norm_phone(p["value"], region)[0] or p["value"]
-            same = next((x for x in phones if (clean.norm_phone(x["value"], region)[0] or x["value"]) == key), None)
+            # the number with its extension: “… x204” is another line than the main number
+            pk = lambda v: (clean.norm_phone(v, region)[0] or v, clean.norm_phone(v, region)[1])
+            key = pk(p["value"])
+            same = next((x for x in phones if pk(x["value"]) == key), None)
             if same is None:
                 phones.append(dict(p))
             elif phone_rank(p.get("type")) < phone_rank(same.get("type")):
@@ -422,7 +429,18 @@ def build_plan(progress=None):
         if kind == "combine":
             full = [by_id[(c["side"], c["id"])] for c in members if (c["side"], c["id"]) in by_id]
             if full:
-                item["result"] = _result(full, combine_recs([tidy(c, region)[0] for c in full], region), region)
+                recs = [tidy(c, region)[0] for c in full]
+                item["result"] = _result(full, combine_recs(recs, region), region)
+                # copies that disagree: one value is kept, so the owner should see which
+                differ = []
+                for k, label in (("birthday", "birthday"), ("company", "company"), ("title", "job title")):
+                    vals = list(dict.fromkeys((r.get(k) or "").strip() for r in recs if (r.get(k) or "").strip()))
+                    if len(vals) > 1:
+                        differ.append(f"{label} ({' / '.join(vals)})")
+                if differ:
+                    item["detail"] += ". The copies disagree on " + ", ".join(differ) + ": one is kept, check it"
+                    if any(d.startswith("birthday") for d in differ):
+                        item["default"] = False
         items.append(item)
 
     # combine: duplicates, then possible matches between one-sided contacts
@@ -1055,7 +1073,7 @@ def _do_shared(item, region, names):
                 raw, c = _fresh(m)
             except Exception:
                 continue
-            rec, _, _ = tidy(c, region)
+            rec = model.editable(c)         # only the shared value changes, nothing the row didn't show
             if item["kind_of"] == "phone":
                 keep = [p for p in rec["phones"] if clean.norm_phone(p["value"], region)[0] != item["value"]]
                 if len(keep) == len(rec["phones"]):

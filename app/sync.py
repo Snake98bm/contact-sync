@@ -555,7 +555,9 @@ def _run(rid, trigger, allow_deletes):
             set_meta("held_deletes", None)
         for lk, m in gone:
             if len(m) == 2:                     # gone from both: keep the last copies in the recycle bin
-                if not (test and not is_test(lk["name"])):
+                if test and not is_test(lk["name"]):
+                    continue                    # a test run leaves it, link and all, for the next full run
+                if True:
                     writer.bin_only(lk["name"], [json.loads(lk["raw_ms"] or "{}")], [json.loads(lk["raw_g"] or "{}")],
                                     photos={s: backup.latest_photo(s, lk[COL[s][0]]) for s in SIDES},
                                     note="sync: deleted in both accounts")
@@ -730,6 +732,7 @@ def _new_contacts(data, names, test, c, lines, folder_ids=frozenset(), allow_cre
     # database than real work, and copying them doubles people. Hold them until they are allowed by name.
     max_new = int(store.load_settings().get("sync_max_creates", 25))
     real = [x for x in todo if not (test and not is_test(common(x[0], x[2], names)["name"]))]
+    left_out = len(real) < len(todo)            # a test run doesn't look at real contacts: it can't end a hold
     held_msg = None
     if len(real) > max_new:
         ok = {tuple(x) for x in meta("held_creates", [])} if allow_creates else set()
@@ -741,9 +744,9 @@ def _new_contacts(data, names, test, c, lines, folder_ids=frozenset(), allow_cre
                         + ". Nothing new was copied. If the database was replaced or emptied, restore it or start "
                           "again instead; allow them only if they are really new.")
             todo = []
-        else:
+        elif not left_out:
             set_meta("held_creates", None)
-    else:
+    elif not left_out:
         set_meta("held_creates", None)
     for side, cid, raw in todo:
         other = OTHER[side]

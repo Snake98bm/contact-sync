@@ -204,7 +204,7 @@ def _client_data(raw, want_type, challenge, origins):
     if cd.get("challenge") != challenge:
         raise Invalid("challenge doesn't match (old page? reload and try again)")
     if cd.get("origin") not in origins:
-        raise Invalid(f"wrong origin {cd.get('origin')}")
+        raise Invalid("wrong web address (open the site by its own name)")
     if cd.get("crossOrigin"):
         raise Invalid("cross-origin use is not allowed")
 

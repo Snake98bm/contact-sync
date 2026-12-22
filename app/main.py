@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import ssl
+import struct
 import threading
 import time
 import urllib.parse
@@ -29,7 +30,17 @@ import writer
 from jobs import Runner
 from version import VERSION
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+class _OneLine(logging.Formatter):
+    """Line breaks in a message are shown as \\n: text a client sent can't fake a log line of its own."""
+    def format(self, record):
+        out = super().format(record)
+        head, sep, trace = out.partition("\nTraceback")      # a traceback stays readable
+        return head.replace("\r", "\\r").replace("\n", "\\n") + sep + trace
+
+
+logging.basicConfig(level=logging.INFO)
+for _h in logging.getLogger().handlers:
+    _h.setFormatter(_OneLine("%(asctime)s %(levelname)s %(name)s %(message)s"))
 log = logging.getLogger("main")
 
 PORT = int(os.environ.get("PORT", "80"))
@@ -94,8 +105,15 @@ def next_backup_text():
 def scheduler():
     last = None
     cert_day = None
+    health_at = 0
     while True:
         try:
+            if time.time() - health_at > 600:      # sign-ins, failing runs, backups: a phone alert, not only a log
+                health_at = time.time()
+                try:
+                    alert.check_health()
+                except Exception:
+                    log.exception("health alert failed")
             s = store.load_settings()
             now = dt.datetime.now()
             if TLS_ON and cert_day != now.date():
@@ -129,12 +147,31 @@ def status_json():
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    MAX_CONNECTIONS = 100           # served at once; more are closed at once (silent connections pile up threads)
+    _slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            log.warning("more than %d connections at once: refused one from %s", self.MAX_CONNECTIONS, client_address[0])
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def handle_error(self, request, client_address):
         """Failed TLS handshakes, scanners and dropped connections are normal: one log line, no trace."""
         import sys
         err = sys.exc_info()[1]
-        if isinstance(err, (ssl.SSLError, ConnectionError, TimeoutError, OSError)):
+        if isinstance(err, (ssl.SSLError, ConnectionError, TimeoutError)):
             log.debug("connection from %s dropped: %s", client_address[0], err)
             return
         super().handle_error(request, client_address)
@@ -230,6 +267,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
+        # a second line of defence: scripts, styles and forms only from this site, never framed
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+                         "form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'")
+        if getattr(self, "secure", False):
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
         for k, v in (headers or {}).items():
             if k != "Cache-Control":
                 self.send_header(k, v)
@@ -322,6 +365,27 @@ class Handler(BaseHTTPRequestHandler):
         return raw
 
     def do_GET(self):
+        self._safely(self._do_GET)
+
+    def do_POST(self):
+        self._safely(self._do_POST)
+
+    def _safely(self, handler):
+        """Last resort: an error no route caught is logged with its route and answered, never a dropped connection
+        with nothing in the log (a disk or network error used to vanish in handle_error)."""
+        try:
+            handler()
+        except (ConnectionError, ssl.SSLError):
+            raise
+        except Exception:
+            log.exception("%s %s failed", self.command, urllib.parse.urlparse(self.path).path[:200])
+            try:
+                self._send(500, "Something went wrong on the server. The error is in the container log.",
+                           "text/plain; charset=utf-8")
+            except Exception:
+                pass
+
+    def _do_GET(self):
         if self._canonical():
             return
         url = urllib.parse.urlparse(self.path)
@@ -458,6 +522,9 @@ class Handler(BaseHTTPRequestHandler):
         # ----- API (cookie or API key) -----
         if path == "/api/status":
             return self._json(status_json())
+        if path == "/api/health":
+            found = alert.problems()
+            return self._json({"ok": not found, "problems": found}, 200 if not found else 503)
         if path == "/api/setup-code":
             return self._json({"code": auth.setup_code(), "passkeys": len(auth.credentials())})
         if path == "/api/signin/microsoft":
@@ -507,6 +574,11 @@ class Handler(BaseHTTPRequestHandler):
             auth.note_failure(ip)
             log.warning("passkey check failed from %s: %s", ip, e)
             return self._json({"error": str(e)}, 400)
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError, struct.error) as e:
+            # a malformed answer (fields that aren't text, bad base64...): the same as a wrong one, not a crash
+            auth.note_failure(ip)
+            log.warning("passkey request from %s could not be read: %s", ip, type(e).__name__)
+            return self._json({"error": "bad request"}, 400)
         return self._json({"error": "not found"}, 404)
 
     def _contact_write(self, path, f, form_all=lambda k: []):
@@ -676,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(e)[:400]}, 500)
         return self._json({"error": "not found"}, 404)
 
-    def do_POST(self):
+    def _do_POST(self):
         if self._canonical():
             return
         path = urllib.parse.urlparse(self.path).path
@@ -699,6 +771,7 @@ class Handler(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
         f = lambda k: form.get(k, [""])[0]
         if path == "/logout":
+            auth.sign_out(self.headers.get("Cookie"))
             return self._redirect("/login", auth.clear_cookie(self.secure))
         if path == "/logout-everywhere":
             auth.logout_everywhere()
@@ -751,7 +824,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/apikeys/revoke":
             return back(auth.revoke_api_key(f("id")))
         if path == "/passkeys/remove":
-            return back(auth.remove_credential(f("id")))
+            err = auth.remove_credential(f("id"))
+            # every session ended with it; this browser gets a fresh one
+            return back(err) if err else self._redirect("/settings?saved=1", auth.make_cookie(self.secure))
         if path == "/settings":
             s = store.load_settings()
             try:
@@ -811,6 +886,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    os.umask(0o077)                  # the database holds every contact: new files are for this user only
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.chmod(store.DB_PATH + suffix, 0o600)
+        except OSError:
+            pass
+    try:
+        os.chmod(store.DATA_DIR, 0o700)
+    except OSError:
+        pass
     store.init()
     writer.init()
     sync.init()

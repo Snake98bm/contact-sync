@@ -43,7 +43,8 @@ class Account:
             "access_token": tok["access_token"],
             "refresh_token": tok.get("refresh_token") or old.get("refresh_token"),
             "expires": time.time() + int(tok.get("expires_in", 3600)) - 120,
-            "account": old.get("account"), "signed_in": old.get("signed_in") or time.time()})
+            "account": old.get("account"), "user_id": old.get("user_id"),
+            "signed_in": old.get("signed_in") or time.time()})
 
     def access_token(self):
         with self._refresh_lock:
@@ -188,6 +189,11 @@ class DeviceLogin:
                                  headers={"Authorization": f"Bearer {tok['access_token']}"})
             except Exception as e:
                 log.warning("signed in, but reading the account name failed: %s", e)
+            if not me.get("id"):
+                # without knowing which account this is, the checks against the wrong account can't work
+                self.state.update(status="failed", error="Signed in, but contact-sync could not check which account "
+                                  "this is, so nothing was saved. Try again in a minute.")
+                return
             email = me.get("mail") or me.get("userPrincipalName")
             main = store.load_tokens().get(MAIN.key) or {}
             if a is not MAIN and me and (me.get("id") and me.get("id") == main.get("user_id")
