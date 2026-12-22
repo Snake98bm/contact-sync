@@ -141,6 +141,22 @@ def test_analyse():
     assert any(f["new"] == "+1 (555) 555-0100" for f in r["phone_fixes"])
 
 
+def test_import_block_keeps_text_written_below_it():
+    notes = ("Met at church\n-----------------------------\nContact Imported:\nHome Street : 1 Example Ave\n\n"
+             "March 2025: new gate code 4521\nHer son Luis: (559) 555-0177\n")
+    own, block = clean.split_import_block(notes)
+    assert "Home Street" in block and "gate code" not in block and "Luis" not in block
+    assert own.startswith("Met at church") and "gate code 4521" in own and "Luis" in own
+
+
+def test_name_key_any_alphabet_and_short_names():
+    assert clean.name_key({"name": "Иван Петров"}) == "иван петров"
+    assert clean.name_key({"name": "李明"}) == "李明"
+    assert clean.name_key({"name": "Al"}) == "al"
+    assert clean.name_key({"name": "José O'Neil"}) == "josé oneil"
+    assert clean.name_key({"name": "Иван Петров"}) != clean.name_key({"name": "Анна Смирнова"})
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

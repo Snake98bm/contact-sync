@@ -144,12 +144,34 @@ def _person(key):
     return next((x for x in (runner.report or {}).get("people", []) if x["key"] == key), None)
 
 
-def _best(p):
-    """Editable record from a fresh read of the most recently changed copy of a person (never
-    from the report, which may be older or from a version without every field)."""
-    import model
-    fresh = [writer._fresh(m)[1] for m in p["members"]]
-    return model.editable(max(fresh, key=lambda c: c.get("updated") or ""))
+def _best(p, with_stamps=False):
+    """Editable record from a fresh read of every copy of a person (never from the report, which may be
+    older or from a version without every field). The newest copy gives the values; emails, phones and
+    addresses that only another copy holds are added, and a birthday or notes the newest copy lacks are
+    taken from the other, so saving the page never deletes what the page did not show.
+    with_stamps: also return {side: last-modified stamp} of what was read, for writer.update(expect=)."""
+    import model, clean, addr as addrmod
+    reads = [(m, *writer._fresh(m)) for m in p["members"]]
+    reads.sort(key=lambda t: t[2].get("updated") or "", reverse=True)
+    rec = model.editable(reads[0][2])
+    for _m, _raw, c in reads[1:]:
+        other = model.editable(c)
+        have = {clean.norm_email(e) for e in rec["emails"]}
+        rec["emails"] += [e for e in other["emails"] if clean.norm_email(e) not in have]
+        pkey = lambda ph: clean.norm_phone(ph.get("value"))[0] or re.sub(r"\D", "", ph.get("value") or "")
+        have = {pkey(ph) for ph in rec["phones"]}
+        rec["phones"] += [ph for ph in other["phones"] if pkey(ph) not in have]
+        akey = lambda a: (addrmod.street_key(a), (a.get("city") or "").strip().lower(), (a.get("postal") or "").strip()[:5])
+        have = {akey(a) for a in rec["addr"]}
+        rec["addr"] += [a for a in other["addr"] if akey(a) not in have]
+        for k in ("birthday", "notes", "middle", "company", "title"):
+            if not rec.get(k) and other.get(k):
+                rec[k] = other[k]
+    if not with_stamps:
+        return rec
+    stamps = {m["side"]: (raw.get("lastModifiedDateTime", "") if m["side"] == "microsoft" else c["updated"])
+              for m, raw, c in reads}
+    return rec, stamps
 
 
 def _site():
@@ -330,7 +352,8 @@ class Handler(BaseHTTPRequestHandler):
                                                 "the latest copy. <a href='/contacts'>Back to Contacts</a></p>"))
             if m.group(2):
                 try:
-                    rec = _best(p)
+                    rec, stamps = _best(p, with_stamps=True)
+                    rec["_stamps"] = stamps
                 except Exception as e:      # deleted or changed elsewhere since the last read, or a network error
                     log.warning("couldn't read %s for editing: %s", p["name"], e)
                     return self._redirect(f"/contacts/{m.group(1)}?" + urllib.parse.urlencode(
@@ -488,7 +511,18 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as e:     # show the form again with what was typed, not the old data
                         return self._send(400, web.contact_edit_page(p, web.parse_edit_form(f, validate=False),
                                                                      str(e), writer.mode()))
-                    warns = writer.update(p["members"], rec)
+                    stamps = rec.pop("_stamps", None) or {}
+                    try:
+                        warns = writer.update(p["members"], rec, expect=stamps or None)
+                    except writer.Refused as e:
+                        if "changed in" not in str(e):
+                            raise
+                        fresh, stamps = _best(p, with_stamps=True)
+                        fresh["_stamps"] = stamps
+                        return self._send(409, web.contact_edit_page(
+                            p, fresh, "This contact was changed in Outlook or Google after you opened the page, so "
+                            "nothing was saved. The form now shows the current details: make your change again.",
+                            writer.mode()))
                     newp = next((x for x in runner.report.get("people", []) if
                                  {c["id"] for c in x["members"]} & {c["id"] for c in p["members"]}), None)
                     dest = f"/contacts/{newp['key']}" if newp else "/contacts"

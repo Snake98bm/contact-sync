@@ -11,7 +11,9 @@ NOREPLY = re.compile(r"^(no-?reply|do-?not-?reply|mailer-daemon|notifications?|b
 SYNC_TOOL = re.compile(r"sync ?gene|syncgene|synced (by|with|from)|sync id|cira ?apps", re.I)
 # Block an older sync/import tool appended to notes: a dashed line, "Contact Imported:", then
 # "Field : value" lines for fields it couldn't map (mostly addresses that are also in the address fields).
-IMPORT_BLOCK = re.compile(r"-{10,}[ \t]*\r?\n[ \t]*Contact Imported:?.*\Z", re.S | re.I)
+# The block ends at the first line that isn't "Field : value": text the owner wrote below it later stays.
+IMPORT_BLOCK = re.compile(r"-{10,}[ \t]*\r?\n[ \t]*Contact Imported:?[^\n]*", re.I)
+IMPORT_FIELD = re.compile(r"^[ \t]*[A-Za-z][\w /&.()-]{0,40}?[ \t]+:(?:[ \t].*)?$")  # "Home Street : 1 Main"
 EXT = re.compile(r"\s*(?:ext\.?|extension|x|#|;|,)\s*(\d{1,6})\s*$", re.I)
 TITLES = {"dr", "mr", "mrs", "ms", "miss", "prof", "rev", "sir"}
 CALLING_CODES = {"US": "1", "CA": "1", "GB": "44", "AU": "61", "NZ": "64", "IE": "353", "MX": "52"}
@@ -80,9 +82,9 @@ def fix_name(name):
 
 
 def name_key(c):
-    n = re.sub(r"[^a-z0-9 ]", "", fix_name(c["name"]).lower())
-    n = " ".join(n.split())
-    return n if len(n) >= 3 else ""
+    """The name in lower case with punctuation dropped, any alphabet ('José', 'Иван', '李明', 'Al')."""
+    n = "".join(ch for ch in fix_name(c.get("name") or "").casefold() if ch.isalnum() or ch.isspace())
+    return " ".join(n.split())
 
 
 def _strict_key(c):
@@ -126,7 +128,21 @@ def split_import_block(notes):
     m = IMPORT_BLOCK.search(notes or "")
     if not m:
         return (notes or "").strip(), ""
-    return notes[:m.start()].strip(), m.group(0)
+    rest = notes[m.end():].split("\n")
+    end, i = 1, 1                            # rest[0] is what follows "Contact Imported:" on its line
+    while i < len(rest):
+        line = rest[i].rstrip("\r")
+        if IMPORT_FIELD.match(line):
+            i += 1
+            end = i
+        elif not line.strip() and i + 1 < len(rest) and IMPORT_FIELD.match(rest[i + 1].rstrip("\r")):
+            i += 1                           # a blank line between field lines
+        else:
+            break
+    block = m.group(0) + "\n".join(rest[:end])
+    after = "\n".join(rest[end:]).strip()
+    own = "\n".join(x for x in (notes[:m.start()].strip(), after) if x)
+    return own, block
 
 
 def keys(c, region="US"):

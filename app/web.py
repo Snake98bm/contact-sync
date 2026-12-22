@@ -833,7 +833,9 @@ def contact_edit_page(p, rec, error="", write_mode="test"):
         f'<p class="sub">Saved to {esc(sides)}. The current version is kept in the history first, so this can be undone.</p>'
         + (f'<div class="banner err">{esc(error)}</div>' if error else "") + test_note
         + f'<form method="post" action="/contacts/{key}/edit">'
-        f'<div class="bar"><div><label>First</label><input type="text" name="given" value="{v("given")}"></div>'
+        + "".join(f'<input type="hidden" name="stamp_{esc(side)}" value="{esc(st)}">'
+                  for side, st in (rec.get("_stamps") or {}).items() if side in ("microsoft", "google"))
+        + f'<div class="bar"><div><label>First</label><input type="text" name="given" value="{v("given")}"></div>'
         f'<div><label>Middle</label><input type="text" name="middle" value="{v("middle")}"></div>'
         f'<div><label>Last</label><input type="text" name="family" value="{v("family")}"></div></div>'
         f'<div class="bar"><div><label>Company</label><input type="text" name="company" value="{v("company")}" style="width:260px"></div>'
@@ -907,6 +909,8 @@ def parse_edit_form(f, validate=True):
         bad("Birthday must look like 1980-02-03, or --02-03 without a year.")
     if not (rec["given"] or rec["family"] or rec["company"]):
         bad("Give a first name, last name or company.")
+    stamps = {side: (f(f"stamp_{side}") or "").strip() for side in ("microsoft", "google")}
+    rec["_stamps"] = {k: v for k, v in stamps.items() if v}
     return rec
 
 
