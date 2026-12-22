@@ -1088,7 +1088,8 @@ value is kept in the conflict list below.</li>
     held = [x for x in ((last or {}).get("blocked"), work.get("held")) if x]
     if held:
         b.append('<div class="banner err">' + "".join(f"<p>{esc(x)}</p>" for x in held)
-                 + '<form method="post" action="/sync/allow-deletes" style="margin-top:8px"><button>Allow exactly '
+                 + '<form method="post" action="/sync/allow-deletes" style="margin-top:8px">'
+                 f'<input type="hidden" name="held" value="{esc(__import__("sync").held_key())}"><button>Allow exactly '
                  'these and run now</button></form><p class="small">Anything not listed here is held again.</p></div>')
     if last and last.get("error"):
         b.append(f'<div class="banner err">Last run: {esc(last["error"])}</div>')

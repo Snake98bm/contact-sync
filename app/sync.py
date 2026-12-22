@@ -467,9 +467,21 @@ def run(trigger="schedule", allow_deletes=False):
         _lock.release()
 
 
-def _names(items, n=15):
+def _names(items, n=None):
+    """Every name by default: the Allow button allows exactly what was listed, so nothing may be left out."""
     names = [f"“{x}”" for x in items]
-    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
+    if n is None or len(names) <= n:
+        return ", ".join(names)
+    return ", ".join(names[:n]) + f" and {len(names) - n} more"
+
+
+def held_key():
+    """A short fingerprint of everything on hold. The Sync page sends it with “Allow exactly these”, and the
+    allow is refused when the hold changed since the page was loaded (a run in between held other contacts)."""
+    import hashlib
+    parts = [json.dumps(sorted(map(str, meta(k, []) or [])), ensure_ascii=False)
+             for k in ("held_deletes", "held_creates", "work_held_deletes")]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
 
 def _run(rid, trigger, allow_deletes):
@@ -519,6 +531,8 @@ def _run(rid, trigger, allow_deletes):
             for lk, s in [x for x in to_delete if x[1] == "google"]:
                 store.x("DELETE FROM links WHERE id=?", (lk["id"],))
                 store.x("INSERT OR IGNORE INTO seen(side, id, ts) VALUES(?,?,?)", ("microsoft", lk["ms_id"], time.time()))
+                # remembered so Cleanup doesn't offer (ticked) to copy it back to Google
+                set_meta("oneway_unlinked", sorted(set(meta("oneway_unlinked", []) or []) | {lk["ms_id"]}))
                 lines.append(f"Unlinked “{lk['name']}”: deleted in Google (Microsoft 365 is only read, it is not copied again)")
             to_delete = [x for x in to_delete if x[1] != "google"]
         max_del = int(store.load_settings().get("sync_max_deletes", 10))
@@ -527,7 +541,7 @@ def _run(rid, trigger, allow_deletes):
             ok = {tuple(x) for x in meta("held_deletes", [])} if allow_deletes else set()
             approved = [x for x in to_delete if (x[0]["ms_id"], x[0]["g_id"]) in ok]
             rest = [x for x in to_delete if (x[0]["ms_id"], x[0]["g_id"]) not in ok]
-            if rest and (len(rest) > max_del or not allow_deletes):
+            if rest:                # anything not on the allowed list is held again, however few
                 held = rest if allow_deletes else to_delete
                 set_meta("held_deletes", [(lk["ms_id"], lk["g_id"]) for lk, _ in held])
                 blocked.append(f"{len(held)} linked contacts were deleted on one side (more than {max_del}): "

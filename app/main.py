@@ -268,6 +268,20 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect("/login?next=" + urllib.parse.quote(path if self.command == "GET" else "/"))
         return True
 
+    def _same_origin(self, path):
+        """A post that relies on the sign-in cookie must come from this site's own pages. The cookie's SameSite mark
+        is not enough: every name under the same domain counts as the same site, so a page on another app there
+        could send a form here. Requests with the API key carry no cookie and are not checked."""
+        if path.startswith("/api/") and auth.api_key_ok(self.headers.get("Authorization")):
+            return True
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin:
+            if origin in {o.lower() for o in _site()[1]}:
+                return True
+            host = (self.headers.get("Host") or "").strip().lower()
+            return bool(host) and origin in (f"https://{host}", f"http://{host}")
+        return (self.headers.get("Sec-Fetch-Site") or "same-origin").lower() in ("same-origin", "none")
+
     @staticmethod
     def _safe_next(nxt):
         """Where to go after signing in: a plain path on this site, or "/". Anything else is refused: another
@@ -578,7 +592,12 @@ class Handler(BaseHTTPRequestHandler):
                     n = sync.start()
                     threading.Thread(target=sync_job, args=("first",), daemon=True).start()
                     return back("msg", f"Sync started: {n} contacts linked. The first run is going now.")
+                if path == "/sync/allow-deletes" and f("held") != sync.held_key():
+                    return back("error", "Nothing was allowed: what is on hold changed since this page was loaded. "
+                                         "The page now shows the current list. Check it and allow again.")
                 if path in ("/sync/run", "/sync/allow-deletes"):
+                    if _job.locked():
+                        return back("error", "A sync run is already going. Nothing new was started.")
                     threading.Thread(target=sync_job, args=("manual", path.endswith("deletes")), daemon=True).start()
                     return back("msg", "Sync run started.")
                 if path == "/sync/work-undrop":
@@ -666,6 +685,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._gate(path):
             return
+        if not self._same_origin(path):
+            log.warning("refused a %s post from another site (Origin %s)", path, (self.headers.get("Origin") or "")[:80])
+            return self._send(403, "Refused: this request was sent from another web site.", "text/plain; charset=utf-8")
         if path.startswith("/auth/"):
             try:
                 body = json.loads(raw or b"{}")
