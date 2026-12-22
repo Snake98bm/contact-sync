@@ -1,8 +1,13 @@
 """Paths, settings.json, the token file and the run history (SQLite)."""
 import json
+import logging
 import os
+import shutil
 import sqlite3
 import threading
+import time
+
+log = logging.getLogger("store")
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "contact-sync.db")
@@ -27,6 +32,28 @@ DEFAULT_SETTINGS = {
 }
 
 _lock = threading.Lock()
+
+# files that are there but could not be read: {path: error}. Their defaults are used, nothing old is deleted
+# (backups are not pruned), and a page banner says so. The first save keeps the damaged file under another name.
+DAMAGED = {}
+
+
+def read_json(path):
+    """The file's JSON, or None when it isn't there (a first start). A file that is there but unreadable is noted
+    in DAMAGED and logged, and None is returned, so callers fall back to defaults without deleting anything."""
+    try:
+        with open(path) as f:
+            obj = json.load(f)
+        DAMAGED.pop(path, None)
+        return obj
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        if path not in DAMAGED:
+            log.error("%s could not be read (%s): using defaults until it is fixed; nothing is pruned meanwhile",
+                      path, e)
+        DAMAGED[path] = str(e)[:200]
+        return None
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs(
@@ -57,22 +84,39 @@ def x(sql, args=()):
         return db.execute(sql, args).lastrowid
 
 
-def _write_private(path, obj):
+def write_private(path, obj, indent=2):
+    """Write JSON so that a crash never leaves half a file: to a temporary file, flushed to disk, then moved into
+    place. The previous copy stays as <name>.bak; a file that could not be read is kept as <name>.damaged-<time>."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if path in DAMAGED and os.path.exists(path):
+        keep = f"{path}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
+        shutil.copy2(path, keep)
+        os.chmod(keep, 0o600)
+        log.warning("kept the unreadable %s as %s before writing a new one", path, keep)
+        DAMAGED.pop(path, None)
+    elif os.path.exists(path):
+        try:
+            shutil.copy2(path, path + ".bak")
+            os.chmod(path + ".bak", 0o600)
+        except OSError:
+            pass
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(obj, f, indent=2)
+        json.dump(obj, f, indent=indent)
+        f.flush()
+        os.fsync(f.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
+_write_private = write_private
+
+
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
-    try:
-        with open(SETTINGS_PATH) as f:
-            s.update({k: v for k, v in json.load(f).items() if k in DEFAULT_SETTINGS})
-    except (OSError, ValueError):
-        pass
+    got = read_json(SETTINGS_PATH)
+    if isinstance(got, dict):
+        s.update({k: v for k, v in got.items() if k in DEFAULT_SETTINGS})
     return s
 
 
@@ -81,11 +125,8 @@ def save_settings(s):
 
 
 def load_tokens():
-    try:
-        with open(TOKENS_PATH) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    got = read_json(TOKENS_PATH)
+    return got if isinstance(got, dict) else {}
 
 
 def save_token(provider, data):

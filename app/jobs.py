@@ -116,7 +116,10 @@ class Runner:
                 json.dump(report, f)
             os.chmod(os.path.join(store.BACKUP_DIR, name, "report.json"), 0o600)
             self.report = report
-            backup.prune(int(settings.get("keep_days", 30)))
+            if store.SETTINGS_PATH in store.DAMAGED:
+                log.warning("settings.json could not be read: old backups are kept until it is fixed")
+            else:
+                backup.prune(int(settings.get("keep_days", 30)))
             store.x("UPDATE runs SET finished=?, ms_count=?, google_count=?, folder=? WHERE id=?",
                     (time.time(), report["counts"]["microsoft"], report["counts"]["google"], name, rid))
             log.info("backup %s: %d Microsoft, %d Google", name, report["counts"]["microsoft"],

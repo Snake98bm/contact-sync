@@ -196,7 +196,8 @@ def test_cleanup():
     assert "lowercase emails" in tidy_titles[("microsoft", "Greg Example")]["detail"]
     combos = {i["title"]: i for i in by("combine")}
     assert combos["Jackie Sample"]["default"] and len(combos["Jackie Sample"]["members"]) == 3
-    assert combos["Vikki"]["default"]
+    # one word to go by (review cs-K2-3): offered, but not ticked in advance
+    assert not combos["Vikki"]["default"] and "Only one name to go by" in combos["Vikki"]["detail"]
     shared = by("shared")
     assert len(shared) == 1 and not shared[0]["default"] and "Anna" in shared[0]["title"]
     assert [i["title"] for i in by("copy")] == ["Lonely Example", "Solo Example"], [i["title"] for i in by("copy")]
@@ -217,7 +218,8 @@ def test_cleanup():
     bob = next(k for k, p in enumerate(sh["people"]) if p["name"] == "Bob Example")
     form = {"plan_id": str(plan["plan_id"]), f"given_{jackie['id']}": "Jacqueline", f"family_{jackie['id']}": "Sample",
             f"shared_{sh['id']}": "strip"}
-    multi = {"item": [str(i["id"]) for i in items if i["default"]], f"strip_{sh['id']}": [str(bob)]}
+    multi = {"item": [str(i["id"]) for i in items if i["default"]] + [str(combos["Vikki"]["id"])],   # Vikki ticked by hand
+             f"strip_{sh['id']}": [str(bob)]}
     # addresses: Greg's (same on both copies) is one item; its ZIP was looked up; Solo's is edited by hand
     adds = {i["title"]: i for i in by("address")}
     g_addr = adds["Greg Example"]

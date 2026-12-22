@@ -36,7 +36,8 @@ import writer
 log = logging.getLogger("cleanup")
 LABEL = {"microsoft": "Microsoft 365", "google": "Google"}
 ORDER = ("tidy", "address", "match", "combine", "shared", "copy", "label", "category")
-PLAN_LAYOUT = 2           # 2 = 0.17.0: one card per person, work contacts by link and domain left out
+PLAN_LAYOUT = 3           # 2 = 0.17.0: one card per person, work contacts by link and domain left out
+                          # 3 = 0.19.0: each member carries its last-changed stamp ("upd"), checked at Apply
 PAUSE = 0.2               # between items, per worker (net.py also paces each service and slows on 429)
 
 SCHEMA = """
@@ -63,8 +64,13 @@ def init():
 
 # ---------- record transforms ----------
 
+_CODE = re.compile(r"&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);", re.I)
+
+
 def _unescape(s):
-    return " ".join(html.unescape(s or "").split())
+    """Web-page codes left by an older tool (“&amp;”) back to characters. Only complete codes with their “;”:
+    “Print&copy Shop” is a name, not a code."""
+    return " ".join(_CODE.sub(lambda m: html.unescape(m.group(0)), s or "").split())
 
 
 def _addr_quality(a):
@@ -350,8 +356,10 @@ def combine_recs(recs, region="US"):
             if e.lower() not in [x.lower() for x in emails]:
                 emails.append(e)
         for p in r.get("phones") or []:
-            key = clean.norm_phone(p["value"], region)[0] or p["value"]
-            same = next((x for x in phones if (clean.norm_phone(x["value"], region)[0] or x["value"]) == key), None)
+            # the number with its extension: “… x204” is another line than the main number
+            pk = lambda v: (clean.norm_phone(v, region)[0] or v, clean.norm_phone(v, region)[1])
+            key = pk(p["value"])
+            same = next((x for x in phones if pk(x["value"]) == key), None)
             if same is None:
                 phones.append(dict(p))
             elif phone_rank(p.get("type")) < phone_rank(same.get("type")):
@@ -421,7 +429,18 @@ def build_plan(progress=None):
         if kind == "combine":
             full = [by_id[(c["side"], c["id"])] for c in members if (c["side"], c["id"]) in by_id]
             if full:
-                item["result"] = _result(full, combine_recs([tidy(c, region)[0] for c in full], region), region)
+                recs = [tidy(c, region)[0] for c in full]
+                item["result"] = _result(full, combine_recs(recs, region), region)
+                # copies that disagree: one value is kept, so the owner should see which
+                differ = []
+                for k, label in (("birthday", "birthday"), ("company", "company"), ("title", "job title")):
+                    vals = list(dict.fromkeys((r.get(k) or "").strip() for r in recs if (r.get(k) or "").strip()))
+                    if len(vals) > 1:
+                        differ.append(f"{label} ({' / '.join(vals)})")
+                if differ:
+                    item["detail"] += ". The copies disagree on " + ", ".join(differ) + ": one is kept, check it"
+                    if any(d.startswith("birthday") for d in differ):
+                        item["default"] = False
         items.append(item)
 
     # combine: duplicates, then possible matches between one-sided contacts
@@ -442,10 +461,18 @@ def build_plan(progress=None):
         if len(sides) < 2:               # (an already linked copy is fine: the extra one merges into it)
             continue
         same = not g["name"].startswith("same ")
-        add("combine", mem[0]["name"] or "(no name)",
-            ("Same name, one in each account → link them" if same
-             else "Same phone or email, different names → link them as one person"),
-            mem, same)
+        # ticked in advance only for a full name (two words or more) whose readable phones and emails don't
+        # disagree: two different people called “Mike”, or with other numbers, are left for the owner to decide
+        side_keys = {s: set().union(*[clean.keys(c, region) for c in mem if c["side"] == s]) for s in sides}
+        clash = all(side_keys.values()) and not set.intersection(*side_keys.values())
+        full = len(clean.name_key(mem[0]).split()) >= 2
+        detail = ("Same name, one in each account → link them" if same
+                  else "Same phone or email, different names → link them as one person")
+        if same and clash:
+            detail += ". Names match but the phones and emails differ: check they are one person"
+        elif same and not full:
+            detail += ". Only one name to go by: check they are one person"
+        add("combine", mem[0]["name"] or "(no name)", detail, mem, same and full and not clash)
         in_combine |= {(c["side"], c["id"]) for c in mem}
 
     # different names sharing a phone or email: the owner decides (households, a business and its staff)
@@ -481,8 +508,11 @@ def build_plan(progress=None):
                 rec = tidy(c, region)[0]
                 holds = [x["value"] for x in rec.get("phones") or []] + list(rec.get("emails") or []) \
                     + [model.addr_line(a) for a in rec.get("addr") or []]
-                add("copy", c["name"] or "(no name)", f"Only in {LABEL[c['side']]} → copy to "
-                    f"{LABEL[sync.OTHER[c['side']]]}", [c], True, makes=holds)
+                detail, tick = f"Only in {LABEL[c['side']]} → copy to {LABEL[sync.OTHER[c['side']]]}", True
+                # one-way mode: a Microsoft contact the sync has already seen was deleted in Google on purpose
+                if sync.one_way() and c["side"] == "microsoft" and c["id"] in set(sync.meta("oneway_unlinked", []) or []):
+                    detail, tick = detail + ". It was deleted in Google earlier: copy it again only if you want it back", False
+                add("copy", c["name"] or "(no name)", detail, [c], tick, makes=holds)
 
     # tidy: every contact that needs a fix. Tidy runs first; combine and copy re-read afterwards.
     def whole(c):                     # every copy of this person (both accounts), for "delete this contact"
@@ -511,18 +541,21 @@ def build_plan(progress=None):
     for n_done, p in enumerate(rep["people"], 1):
         if n_done % 10 == 1:
             say(f"Checking addresses ({n_done} of {n_people} people)")
-        seen_addr = {}
+        groups = []        # one per place, whatever its type: the same street in another town is another place
         for c in p["members"]:
             for a in c.get("addr") or []:
-                k = _street_key(a) or f"(no street) {a.get('type')}"   # one row per place, whatever its type
-                g = seen_addr.setdefault(k, {"addr": a, "members": []})
+                k = _street_key(a) or f"(no street) {a.get('type')}"
+                g = next((g for g in groups if g["key"] == k and _no_clash(g["addr"], a)), None)
+                if g is None:
+                    g = {"key": k, "addr": a, "members": []}
+                    groups.append(g)
                 if (g["addr"].get("type") or "other") == "other" and (a.get("type") or "other") != "other":
                     g["addr"] = a                                    # show Work/Home over Other
                 if all(m is not c for m in g["members"]):      # a contact listing it twice counts once
                     g["members"].append(c)
         rows = {}          # fixed address -> one row, even when the copies typed it differently
-        for skey, g in seen_addr.items():
-            a = g["addr"]
+        for n_g, g in enumerate(groups):
+            skey, a = g["key"], g["addr"]
             after, how, confident = addr.fix(a, lookup=lookup, zip_city=zip_city, city_zip=city_zip,
                                              osm_lookup=lookup and osm_lookup)
             changed = any((after.get(x) or "") != (a.get(x) or "") for x in ("street", "city", "region", "postal", "country"))
@@ -536,7 +569,7 @@ def build_plan(progress=None):
             fixed = (_street_key(after), (after.get("city") or "").strip().lower(), (after.get("postal") or "")[:5])
             row = rows.get(fixed) if fixed[0] and not missing else None
             if row is None:
-                rows[fixed if fixed[0] and not missing else ("", skey)] = {
+                rows[fixed if fixed[0] and not missing else ("", skey, n_g)] = {
                     "a": a, "after": after, "detail": detail, "members": list(g["members"]),
                     "ok": bool(changed and confident), "keys": [skey], "also": []}
                 continue
@@ -565,7 +598,12 @@ def build_plan(progress=None):
             continue
         p = person_of.get(("google", g_id)) or person_of.get(("microsoft", ms_id))
         detail = "; ".join(f"{LABEL[s]} gets " + ", ".join(x["after"][4:] for x in adds[s]) for s in sync.SIDES if adds[s])
-        add("match", (p and p["name"]) or b["name"] or a["name"] or "(no name)", detail, [a, b], True,
+        # a link from before 0.18.0 may join two people (same phone, same first name): not ticked then
+        one = clean.same_person_name(a, b)
+        if not one:
+            detail = (f"Names differ ({a['name'] or 'no name'} / {b['name'] or 'no name'}): check these are one person "
+                      "before ticking. ") + detail
+        add("match", (p and p["name"]) or b["name"] or a["name"] or "(no name)", detail, [a, b], one,
             pkey=pkey(b), person=whole(b), adds=adds, noroom=noroom)
 
     # labels
@@ -588,6 +626,12 @@ def build_plan(progress=None):
     for n, i in enumerate(sorted(items, key=lambda i: (section(i["kind"]), (i["title"] or "").lower(),
                                                        i.get("pkey") or "", ORDER.index(i["kind"]))), 1):
         i["id"] = n
+    # each contact's last-changed stamp as it was read now: Apply leaves a row alone when its contact changed since
+    for i in items:
+        for m in (i.get("members") or []) + (i.get("person") or []):
+            c = by_id.get((m["side"], m["id"]))
+            if c is not None:
+                m["upd"] = c.get("updated") or ""
     plan = {"created": time.time(), "items": sorted(items, key=lambda i: i["id"]), "readonly": len(ro),
             "ro_ids": sorted([s, i] for s, i in ro), "layout": PLAN_LAYOUT,
             "counts": {k: sum(1 for i in items if i["kind"] == k) for k in ORDER}}
@@ -744,6 +788,7 @@ def _apply(plan_id, selected, backup_runner):
     selected = _choices(selected)
     region = store.load_settings().get("default_region", "US")
     ok = failed = skipped = 0
+    began = False                   # only a plan whose rows were tried counts as applied
     writer.busy["cleanup"] = True                    # sync runs skip while this is set
     try:
         ro = worksync.read_only_ids()                # read-only work contacts: never changed, even from an old plan
@@ -763,11 +808,30 @@ def _apply(plan_id, selected, backup_runner):
         if writer.busy.get("sync"):
             raise RuntimeError("A sync run is still going after 15 minutes; nothing was changed. Try again later.")
         row = store.q("SELECT * FROM cleanup_plans WHERE id=?", (plan_id,))[0]
+        if row["applied"]:
+            raise writer.Refused("This plan was applied already. Nothing was changed: press “Rebuild the plan from "
+                                 "the accounts now” to see what is left.")
         items = [dict(i, choice=selected[i["id"]]) for i in json.loads(row["plan"])["items"] if i["id"] in selected]
         if backup_runner is not None:
             _backup_affected(items)
         names = {}
         tally = threading.Lock()
+        touched = set()                 # contacts this Apply changed: their new stamps are its own doing
+
+        def unchanged(i):
+            """Refused when a contact of this row was changed (by a sync run, or by hand) after the plan was built:
+            the row would write what the plan saw over the newer details, or copy a contact a second time."""
+            for m in (i.get("members") or []) + (i.get("person") or []):
+                key = (m["side"], m["id"])
+                if key in touched or "upd" not in m:
+                    continue
+                try:
+                    _, c = _fresh(m)
+                except Exception:
+                    continue                # gone: each kind's own code says what that means
+                if (c.get("updated") or "") != m["upd"]:
+                    raise writer.Refused(f"{m.get('name') or 'this contact'} changed in {LABEL[m['side']]} after the "
+                                         "plan was made; rebuild the plan to see it as it is now")
 
         def one(i):
             nonlocal ok, failed, skipped
@@ -777,11 +841,15 @@ def _apply(plan_id, selected, backup_runner):
             try:
                 if read_only(i, ro):
                     raise writer.Refused("copied from the work account, which is read only")
+                if i["kind"] not in ("label", "category"):
+                    unchanged(i)
                 result = {"tidy": _do_tidy, "address": _do_address, "match": _do_match, "combine": _do_combine, "shared": _do_shared, "copy": _do_copy,
                           "label": _do_label, "category": _do_category}[i["kind"]](i, region, names)
                 if result:
                     _say(f"✓ {i['title']}: {result}")
                     outcome = "ok"
+                with tally:
+                    touched.update((m["side"], m["id"]) for m in (i.get("members") or []) + (i.get("person") or []))
             except writer.Refused as e:
                 _say(f"– {i['title']}: skipped ({e})")
             except Exception as e:
@@ -798,6 +866,7 @@ def _apply(plan_id, selected, backup_runner):
 
         # items that touch the same contact run in order, in one worker; different people run at once
         per_contact = [i for i in items if i["kind"] not in ("label", "category")]
+        began = True
         par.run_all(lambda grp: [one(i) for i in grp], _groups(per_contact))
         for i in items:                              # account-wide steps last, one at a time
             if i["kind"] in ("label", "category"):
@@ -807,8 +876,8 @@ def _apply(plan_id, selected, backup_runner):
         failed += 1
     finally:
         try:
-            store.x("UPDATE cleanup_plans SET applied=?, result=? WHERE id=?",
-                    (time.time(), json.dumps({"ok": ok, "failed": failed, "skipped": skipped,
+            store.x("UPDATE cleanup_plans SET applied=COALESCE(applied, ?), result=? WHERE id=?",
+                    (time.time() if began else None, json.dumps({"ok": ok, "failed": failed, "skipped": skipped,
                                               "log": state["log"][-500:]}), plan_id))
         finally:                    # always, whatever the database does (a full disk left 0.17.0 looking busy)
             state.update(running=False, step="")
@@ -963,8 +1032,10 @@ def _do_address(item, region, _names):
         same_type = [a for a in rec["addr"] if a.get("type") == item["addr_type"]]
         # every way this place was typed (older plans stored one plainer key)
         want = {_street_key({"street": k}) for k in item.get("street_keys") or [item["street_key"]]}
-        targets = [a for a in rec["addr"] if _street_key(a) in want]
-        if not targets and len(same_type) == 1:
+        # the same street in another town (a filled-in city or ZIP that disagrees) is another place: left alone
+        near = lambda a: _no_clash(a, item.get("before") or {}) or _no_clash(a, item.get("after") or {})
+        targets = [a for a in rec["addr"] if _street_key(a) in want and near(a)]
+        if not targets and len(same_type) == 1 and near(same_type[0]):
             targets = same_type
         if not targets:
             continue
@@ -1002,7 +1073,7 @@ def _do_shared(item, region, names):
                 raw, c = _fresh(m)
             except Exception:
                 continue
-            rec, _, _ = tidy(c, region)
+            rec = model.editable(c)         # only the shared value changes, nothing the row didn't show
             if item["kind_of"] == "phone":
                 keep = [p for p in rec["phones"] if clean.norm_phone(p["value"], region)[0] != item["value"]]
                 if len(keep) == len(rec["phones"]):
@@ -1046,6 +1117,9 @@ def _do_shared_ok(item, region):
 
 def _do_copy(item, region, _names):
     m = item["members"][0]
+    col = "ms_id" if m["side"] == "microsoft" else "g_id"
+    if store.q(f"SELECT 1 FROM links WHERE {col}=?", (m["id"],)):
+        raise writer.Refused("already copied and linked since the plan was made")
     raw, c = _fresh(m)
     rec, _, _ = tidy(c, region)
     other = sync.OTHER[m["side"]]

@@ -15,6 +15,7 @@ import hashlib
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -47,6 +48,9 @@ def names():
     return out
 
 
+_carried = set()                    # the site certificate's names, read by ensure()
+
+
 def canonical_host():
     """The one name the site is used under (passkeys are tied to it): PUBLIC_HOST, else the first
     TLS name with a dot in it, else the first TLS name."""
@@ -54,6 +58,8 @@ def canonical_host():
     if env:
         return env
     n = [x for x in names() if x not in ("localhost", "127.0.0.1")]
+    if _carried:                    # a name the certificate doesn't carry yet would only give browser errors
+        n = [x for x in n if x in _carried] or n
     dotted = [x for x in n if "." in x and not _is_ip(x)]
     return (dotted or n or ["localhost"])[0]
 
@@ -128,6 +134,35 @@ def _days_left(path):
         return -1
 
 
+def _openssl_ext(path, ext):
+    try:
+        with open(path) as f:
+            pem = f.read()
+        return subprocess.run(["openssl", "x509", "-noout", "-ext", ext], input=pem, capture_output=True,
+                              text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def cert_names(path=None):
+    """The DNS names and IP addresses a certificate carries (subjectAltName)."""
+    out = _openssl_ext(path or CERT, "subjectAltName")
+    return {x.split(":", 1)[1].strip().lower() for x in re.split(r"[,\n]", out)
+            if x.strip().startswith(("DNS:", "IP Address:"))}
+
+
+def ca_covers(name):
+    """Whether the authority's name limits allow this name (True when it has none or they can't be read)."""
+    out = _openssl_ext(CA_CERT, "nameConstraints")
+    if "Permitted" not in out:
+        return True
+    allowed = [x.split(":", 1)[1].strip().lower() for x in re.split(r"[\n]", out.split("Permitted", 1)[1])
+               if x.strip().startswith(("DNS:", "IP:"))]
+    if _is_ip(name):
+        return True                 # IP limits are written as address/mask: not checked here
+    return any(name == a or name.endswith("." + a.lstrip(".")) for a in allowed if a)
+
+
 def ensure():
     """Make the CA and the site certificate if needed; renew the site certificate when it is
     close to expiring. Returns True if the site certificate changed."""
@@ -139,9 +174,22 @@ def ensure():
         for p in (CERT, KEY):
             if os.path.exists(p):
                 os.remove(p)
-    if not (os.path.exists(CERT) and os.path.exists(KEY)) or _days_left(CERT) < RENEW_DAYS:
+    missing = [x for x in n if x not in cert_names()] if os.path.exists(CERT) else []
+    if missing:
+        outside = [x for x in missing if not ca_covers(x)]
+        if outside:
+            log.error("TLS_NAMES has %s, which the site's certificate authority does not cover. Browsers will refuse "
+                      "it. To use it: stop the container, delete data/tls/, start again, install the new certificate "
+                      "on every device and add new passkeys.", ", ".join(outside))
+        else:
+            log.info("TLS_NAMES changed (%s new): making a new site certificate", ", ".join(missing))
+    global _carried
+    if not (os.path.exists(CERT) and os.path.exists(KEY)) or _days_left(CERT) < RENEW_DAYS or \
+            (missing and not [x for x in missing if not ca_covers(x)]):
         _make_leaf(n)
+        _carried = cert_names()
         return True
+    _carried = cert_names()
     return False
 
 

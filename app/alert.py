@@ -70,3 +70,51 @@ def after_run(now=None):
         return
     if send("contact-sync: sync is on hold", hold_text(hold)) is None:
         sync.set_meta("hold_alerted", now)
+
+
+FAILING_AFTER = 4 * 3600      # the sync is on but no run ended well for this long
+
+
+def problems(now=None):
+    """What keeps the sync or the nightly backup from working, in a few words each (counts only, no names)."""
+    import google
+    import msgraph
+    import store
+    now = now or time.time()
+    out = []
+    s = store.load_settings()
+    if s.get("sync_enabled"):
+        for label, st in (("Microsoft 365", msgraph.status()), ("Google", google.status())):
+            if st.get("state") != "ok":
+                out.append(f"{label} sign-in needs attention ({st.get('state')}): sign in again on the Dashboard")
+        good = store.q("SELECT MAX(finished) AS t FROM sync_runs WHERE finished IS NOT NULL AND "
+                       "(error IS NULL OR error='')")[0]["t"]
+        first = store.q("SELECT MIN(started) AS t FROM sync_runs")[0]["t"]
+        if first and now - (good or first) > FAILING_AFTER:
+            out.append(f"no sync run has ended without an error for {int((now - (good or first)) // 3600)} hours")
+    if s.get("backup_enabled"):
+        last = store.q("SELECT error, started FROM runs ORDER BY id DESC LIMIT 1")
+        if last and last[0]["error"] and now - (last[0]["started"] or 0) < 2 * 86400:
+            out.append("the last nightly backup failed: " + str(last[0]["error"])[:120])
+    if store.DAMAGED:
+        out.append("a settings file could not be read: defaults are in use")
+    return out
+
+
+def check_health(now=None):
+    """Called by the scheduler: alert when something stops the sync or backup, then once a day (or when what is
+    wrong changes) while it lasts."""
+    if not NTFY_URL:
+        return
+    now = now or time.time()
+    found = problems(now)
+    last = sync.meta("health_alerted") or {}
+    if not found:
+        if last:
+            sync.set_meta("health_alerted", None)
+        return
+    text = "; ".join(found)
+    if last and last.get("text") == text and now - last.get("t", 0) < REPEAT:
+        return
+    if send("contact-sync needs attention", text + ".") is None:
+        sync.set_meta("health_alerted", {"t": now, "text": text})

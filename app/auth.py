@@ -39,22 +39,14 @@ _setup = {"code": ""}
 # ---------- storage ----------
 
 def _load():
-    try:
-        with open(AUTH_PATH) as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        d = {}
+    d = store.read_json(AUTH_PATH)
+    d = d if isinstance(d, dict) else {}
     d.setdefault("credentials", [])
     return d
 
 
 def _save(d):
-    os.makedirs(os.path.dirname(AUTH_PATH), exist_ok=True)
-    tmp = AUTH_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(d, f, indent=1)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, AUTH_PATH)
+    store.write_private(AUTH_PATH, d, indent=1)
 
 
 def _init_file():
@@ -74,6 +66,8 @@ def _init_file():
 def is_set():
     """True once any way to sign in exists (a passkey or a password)."""
     d = _load()
+    if AUTH_PATH in store.DAMAGED:
+        return True             # never offer the first-time setup over sign-ins that only couldn't be read
     return bool(d["credentials"] or (d.get("password") or {}).get("hash"))
 
 
@@ -280,24 +274,45 @@ def remove_credential(cred_id):
         d["credentials"] = [c for c in d["credentials"] if c["id"] != cred_id]
         if len(d["credentials"]) == before:
             return "No such passkey."
+        d["key"] = secrets.token_hex(32)    # browsers signed in with it (or a copy of the cookie) are signed out
         _save(d)
-    log.info("passkey removed")
+    log.info("passkey removed; every session was signed out")
     return ""
 
 
 # ---------- rate limit ----------
 
+GLOBAL_FAILS, GLOBAL_WINDOW = 30, 900      # wrong tries from all addresses together
+
+
 def too_many_failures(ip):
+    """10 wrong tries from one address in 5 minutes, or 30 from all addresses in 15 minutes (a device that keeps
+    changing its address on the home network): password sign-in pauses; passkeys still work."""
     now = time.time()
     with _lock:
         recent = [t for t in _failed.get(ip, []) if now - t < 300]
         _failed[ip] = recent
-        return len(recent) >= 10
+        everyone = sum(1 for ts in _failed.values() for t in ts if now - t < GLOBAL_WINDOW)
+        return len(recent) >= 10 or everyone >= GLOBAL_FAILS
 
 
 def note_failure(ip):
+    now = time.time()
     with _lock:
-        _failed.setdefault(ip, []).append(time.time())
+        _failed.setdefault(ip, []).append(now)
+        for k in [k for k, ts in _failed.items() if not any(now - t < GLOBAL_WINDOW for t in ts)]:
+            _failed.pop(k, None)            # keep the table small
+        everyone = sum(1 for ts in _failed.values() for t in ts if now - t < GLOBAL_WINDOW)
+    if everyone == GLOBAL_FAILS:
+        log.warning("%d wrong sign-in tries in %d minutes from several addresses: password sign-in paused",
+                    everyone, GLOBAL_WINDOW // 60)
+        try:
+            import alert
+            alert.send("contact-sync: many wrong sign-in tries",
+                       f"{everyone} wrong sign-in tries in 15 minutes. Password sign-in is paused for a while; "
+                       "passkeys still work.", tags="warning", priority="high")
+        except Exception:
+            pass
 
 
 # ---------- sessions ----------
@@ -330,12 +345,37 @@ def logged_in(cookie_header):
     exp, nonce, sig = token.split(".")
     want = base64.urlsafe_b64encode(hmac.new(bytes.fromhex(d["key"]), f"{exp}.{nonce}".encode(),
                                              hashlib.sha256).digest()).decode().rstrip("=")
-    if not hmac.compare_digest(sig, want):
+    if not hmac.compare_digest(sig.encode("utf-8", "replace"), want.encode()):
         return False
+    if nonce in (d.get("signed_out") or {}):
+        return False                    # this browser pressed Log out: its cookie is dead, copies included
     try:
         return int(exp) > time.time()
     except ValueError:
         return False
+
+
+def sign_out(cookie_header):
+    """Log out: the cookie's random part is remembered until its end date and refused from then on."""
+    token = None
+    for part in (cookie_header or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == COOKIE:
+            token = v
+    if not token or token.count(".") != 2:
+        return
+    exp, nonce, _ = token.split(".")
+    try:
+        exp = int(exp)
+    except ValueError:
+        return
+    with _lock:
+        d = _load()
+        now = time.time()
+        gone = {n: e for n, e in (d.get("signed_out") or {}).items() if e > now}
+        gone[nonce] = exp
+        d["signed_out"] = gone
+        _save(d)
 
 
 def logout_everywhere():

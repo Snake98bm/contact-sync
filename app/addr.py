@@ -112,6 +112,12 @@ def split_street(a):
             lines.pop()
             continue
         if state_code(last) in STATES and "region" not in found and len(last) <= 20:
+            zs = zip_state(found.get("postal"))
+            if len(last.strip(" .")) > 2 and zs and zs != state_code(last) and "city" not in found:
+                # "…, Washington, 20500": a state name before a ZIP of another state is the town
+                found["city"] = last
+                lines.pop()
+                break
             found["region"] = state_code(last)
             lines.pop()
             continue
@@ -157,6 +163,8 @@ def offline_fix(a):
         a["region"] = state_code(a["region"])
     if not a.get("region") and a.get("postal") and in_us(a):
         a["region"] = zip_state(a["postal"])
+        if a["region"]:
+            a["_state_from_zip"] = True        # fix() asks the lookup to confirm it
     if (a.get("country") or "").lower().strip(".") in COUNTRY_WORDS:
         a["country"] = "United States"
     return a
@@ -374,6 +382,8 @@ def fix(a, lookup=True, zip_city=None, city_zip=None, osm_lookup=False):
     a, how, confident, po_box = _street_extras(a)
     before = dict(a)
     a = offline_fix(a)
+    state_from_zip = a.pop("_state_from_zip", False)
+    confirmed = False                        # the Census Bureau knew this address
     if not in_us(a):
         lookup = osm_lookup = False          # the Census Bureau and the US-only OpenStreetMap search can't know it
     lines = [ln.strip() for ln in (a.get("street") or "").replace("\r", "").split("\n") if ln.strip()]
@@ -449,6 +459,12 @@ def fix(a, lookup=True, zip_city=None, city_zip=None, osm_lookup=False):
             got = None
             failed = str(e)[:120]
         if got:
+            confirmed = True
+            have = state_code(a.get("region") or "")
+            if have and got.get("region") and state_code(got["region"]) != have:
+                a["region"] = state_code(got["region"])
+                how.append(f"state {have} looks wrong: the Census Bureau has {a['region']} for {got['matched']}")
+                confident = False
             filled =[k for k in ("city", "region", "postal") if not (a.get(k) or "").strip() and got.get(k)]
             for k in filled:
                 a[k] = got[k]
@@ -496,6 +512,13 @@ def fix(a, lookup=True, zip_city=None, city_zip=None, osm_lookup=False):
                 how.append("no match found (Census Bureau" + (" or OpenStreetMap" if osm_lookup else "")
                            + "): fill in by hand if you like")
                 confident = False
+    if state_from_zip and not confirmed:
+        how.append("state guessed from the ZIP (the address lookup could not confirm it): check it")
+        confident = False
+    zs, st = zip_state(a.get("postal")), state_code(a.get("region") or "")
+    if not confirmed and in_us(a) and zs and st and zs != st:
+        how.append(f"the ZIP {(a.get('postal') or '')[:5]} belongs to {zs}, not {st}: check it")
+        confident = False
     # still no ZIP: if every other contact in this town has the same one, suggest it (to check)
     town = ((a.get("city") or "").strip().lower(), state_code(a.get("region") or ""))
     if (a.get("street") or "").strip() and not (a.get("postal") or "").strip() and (city_zip or {}).get(town):

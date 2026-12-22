@@ -99,6 +99,9 @@ def finish_login(pasted):
             "grant_type": "authorization_code", "code_verifier": verifier})
     except net.HttpError as e:
         return "Google refused the code: " + (e.json().get("error_description") or str(e))[:200]
+    except Exception as e:              # no network, no DNS, timed out
+        log.warning("Google sign-in: could not reach Google: %s", e)
+        return "Could not reach Google to finish the sign-in. Check the network and try again."
     _pending.clear()
     if not tok.get("refresh_token"):
         return "Google didn't return a refresh token. Remove contact-sync's access in your Google account and try again."
@@ -108,7 +111,8 @@ def finish_login(pasted):
         person, email = whoami(tok["access_token"])
     except Exception as e:
         log.warning("signed in, but reading the account failed: %s", e)
-        person, email = None, None
+        return ("Signed in, but contact-sync could not check which Google account this is, so nothing was saved. "
+                "Try again in a minute.")
     before = _linked_person()
     if before and person and before != person:
         log.warning("Google sign-in refused: a different account than the linked one")

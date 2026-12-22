@@ -1,6 +1,7 @@
 """Server-rendered pages."""
 import html
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -82,6 +83,16 @@ def pill(text, cls):
     return f'<span class="pill p-{cls}">{esc(text)}</span>'
 
 
+def _damaged_banner():
+    import store
+    if not store.DAMAGED:
+        return ""
+    names = ", ".join(sorted(os.path.basename(p) for p in store.DAMAGED))
+    return (f'<div class="banner err">{esc(names)} could not be read, so defaults are used: the sync and nightly '
+            "backups may be off, and old backups are not deleted. The container log says why. Fix or restore the "
+            "file, or save Settings again to start a new one (the unreadable file is kept).</div>")
+
+
 def page(title, active, body, refresh=False, nav_on=True):
     links = [("/", "Dashboard"), ("/contacts", "Contacts"), ("/sync", "Sync"), ("/cleanup", "Cleanup"),
              ("/report", "Report"),
@@ -104,7 +115,7 @@ catch(e){}},2500)</script>"""
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v={VERSION}"><link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0d8078"><meta name="apple-mobile-web-app-title" content="Contacts">
 <style>{CSS}</style></head><body><header><div class="wrap top"><div class="brand"><img src="/favicon.svg" alt="">
-Contact Sync</div><nav>{nav}</nav></div></header><main class="wrap">{body}
+Contact Sync</div><nav>{nav}</nav></div></header><main class="wrap">{_damaged_banner() if nav_on else ""}{body}
 <p class="muted small" style="margin-top:40px">contact-sync {VERSION} · changes are made only from Contacts and the
 recycle bin, and every change keeps a copy first.</p></main>{js}</body></html>"""
 
@@ -194,7 +205,10 @@ def cert_page(fingerprint, host, origin):
 each device you use. Browsers then trust <b>{esc(origin)}</b> with no warning, which passkeys need. It is limited
 to this site's names, so it can't vouch for any other website.</p>
 <p><a class="btn" href="/ca.crt">Download the certificate</a></p>
-<p class="small">Check it before trusting it. SHA-256 fingerprint:<br><code class="break">{esc(fingerprint)}</code></p>
+<p class="small">Check it before trusting it. SHA-256 fingerprint:<br><code class="break">{esc(fingerprint)}</code><br>
+This page comes over a plain connection, so compare the fingerprint with a copy you can trust: the
+<b>CA SHA-256</b> line in the container log (<code>docker logs contact-sync</code>), or Settings on a device that is
+already set up.</p>
 <h2>Windows</h2><ol class="small">
 <li>Open the downloaded <code>contact-sync-ca.crt</code> → <b>Install Certificate…</b></li>
 <li>Store location: <b>Current User</b> → Next.</li>
@@ -1088,7 +1102,9 @@ value is kept in the conflict list below.</li>
     held = [x for x in ((last or {}).get("blocked"), work.get("held")) if x]
     if held:
         b.append('<div class="banner err">' + "".join(f"<p>{esc(x)}</p>" for x in held)
-                 + '<form method="post" action="/sync/allow-deletes" style="margin-top:8px"><button>Allow exactly '
+                 + '<form method="post" action="/sync/allow-deletes" style="margin-top:8px">'
+                 f'<input type="hidden" name="held" value="{esc(__import__("sync").held_key())}">'
+                 f'<button{" disabled" if st["running"] else ""}>Allow exactly '
                  'these and run now</button></form><p class="small">Anything not listed here is held again.</p></div>')
     if last and last.get("error"):
         b.append(f'<div class="banner err">Last run: {esc(last["error"])}</div>')
@@ -1197,6 +1213,7 @@ SAVE_CHOICES_JS = """<script>(function(){
 // Keep the owner's ticks, choices and name edits in this browser, per plan, so a reload or a trip to
 // Settings doesn't lose them. Cleared once the plan has been applied (the page then shows results).
 const key='cs-cleanup-PLANID', f=document.getElementById('cf');if(!f)return;
+try{for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(k&&k.startsWith('cs-cleanup-')&&k!==key)localStorage.removeItem(k)}}catch(x){}
 const save=()=>{try{const s={};for(const e of f.elements){if(!e.name||e.type==='hidden'||e.type==='submit')continue;
 const k=e.type==='checkbox'||e.type==='radio'?e.name+'|'+e.value:e.name;
 s[k]=(e.type==='checkbox'||e.type==='radio')?e.checked:e.value}localStorage.setItem(key,JSON.stringify(s))}catch(x){}};
@@ -1554,5 +1571,5 @@ def cleanup_page(plan, st, write_mode, msg="", error="", people=None):
     b.append(f'<p style="margin-top:20px"><button onclick="return confirm(\'Apply the ticked changes to both '
              f'accounts? A backup is taken first.\')">Apply the ticked changes</button>{off}</p>'
              '<input type="hidden" name="form_end" value="1"></form>')     # last field: proves the form came whole
-    b.append(NAME_JS + SAVE_CHOICES_JS.replace("PLANID", str(int(plan["plan_id"]))))
+    b.append(NAME_JS + SAVE_CHOICES_JS.replace("PLANID", f'{int(plan["plan_id"])}-{int(plan.get("created") or 0)}'))
     return page("Cleanup", "/cleanup", "".join(b))
